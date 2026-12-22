@@ -1,6 +1,6 @@
 # Source
 
 Snapshot: feeds/packages/utils/coremark
-Commit: 84bd86384928955b568988ca0e09e2c78c75173d
+Commit: 8d87bed9f6714dfdafe807aedf63f0a35e36b8cc
 
 Built directly from package/user-apps. Relative build-tool includes adjusted to TOPDIR.

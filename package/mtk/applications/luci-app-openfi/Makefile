@@ -5,7 +5,6 @@
 #
 
 include $(TOPDIR)/rules.mk
-include $(INCLUDE_DIR)/package.mk
 
 LUCI_TITLE:=OpenFi Proprietary Configuration.
 LUCI_DEPENDS:=+luci-base

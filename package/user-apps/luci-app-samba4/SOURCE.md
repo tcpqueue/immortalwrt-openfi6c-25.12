@@ -1,6 +1,6 @@
 # Source
 
 Snapshot: feeds/luci/applications/luci-app-samba4
-Commit: d6167ea0645cbd1327708d85f94824f42d0eb872
+Commit: f3a8385c9ed93ded6a6ed61ee481a08d6864dc99
 
 Built directly from package/user-apps. Relative build-tool includes adjusted to TOPDIR.

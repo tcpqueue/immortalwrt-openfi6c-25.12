@@ -27,8 +27,8 @@ define Package/luci-app-statistics/conffiles
 /etc/config/luci_statistics
 endef
 
-PKG_SRC_VERSION:=26.249.28459~d6167ea
-PKG_PO_VERSION:=26.249.28459~d6167ea
+PKG_SRC_VERSION:=26.349.10384~f3a8385
+PKG_PO_VERSION:=26.349.10384~f3a8385
 
 include $(TOPDIR)/feeds/luci/luci.mk
 

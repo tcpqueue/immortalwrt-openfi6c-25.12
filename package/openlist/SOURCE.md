@@ -1,6 +1,6 @@
 # Source
 
 Upstream: https://github.com/OpenListTeam/OpenList-OpenWRT.git
-Commit: 4bf72661c700d7209e78228f3d3c618443d5b9df
+Commit: 6b69a85fcc2ce0814eec8044d1c32ad5d181b87e
 
 Direct package source snapshot; no feed entry or nested Git repository.

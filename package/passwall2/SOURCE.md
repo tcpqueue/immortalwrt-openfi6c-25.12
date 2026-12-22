@@ -1,6 +1,6 @@
 # Source
 
 Upstream: https://github.com/Openwrt-Passwall/openwrt-passwall2.git
-Commit: e3788855d3cb3ddc3f4027ea2480d7c19019f033
+Commit: 432261c7dff230d48fcfea1ef403683278276b38
 
 Direct package source snapshot; no feed entry or nested Git repository.

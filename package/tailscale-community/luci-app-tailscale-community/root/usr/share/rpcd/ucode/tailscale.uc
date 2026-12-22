@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { access, popen, readfile, writefile, unlink } from 'fs';
+import { access, popen, readfile, writefile, rename, unlink } from 'fs';
 import { cursor } from 'uci';
 
 const uci = cursor();
@@ -71,6 +71,8 @@ methods.get_status = {
 				if (status_data?.Peer) {
 					for (let p in status_data.Peer) {
 						let peer = status_data.Peer[p];
+						// Hide peers owned by a shared-to user, matching 'tailscale status'.
+						if (peer?.ShareeNode) continue;
 						peer_map[peer.ID] = {
 							ip: join('<br>', peer?.TailscaleIPs || []),
 							hostname: split(peer?.DNSName || '', '.')[0] || peer?.HostName || '',
@@ -90,6 +92,30 @@ methods.get_status = {
 
 		data.peers = peer_map;
 		return data;
+	}
+};
+
+methods.get_groups = {
+	call: function() {
+		let groups = [];
+		let supported = false;
+		try {
+			let init = readfile('/etc/init.d/tailscale');
+			if (init != null
+				&& index(init, 'config_get group') != -1
+				&& index(init, 'procd_set_param group') != -1)
+				supported = true;
+		} catch (e) { /* ignore */ }
+		try {
+			let raw = readfile('/etc/group');
+			if (raw != null) {
+				for (let line in split(raw, '\n')) {
+					let name = split(line, ':')[0];
+					if (name != '') push(groups, name);
+				}
+			}
+		} catch (e) { /* ignore */ }
+		return { groups: groups, supported: supported };
 	}
 };
 
@@ -149,7 +175,6 @@ methods.do_login = {
 		if (status.status != 'logout') {
 			return { error: 'Tailscale is already logged in and running.' };
 		}
-
 		// --- 1. Prepare and Run Login Command (Once) ---
 		const loginserver = trim(form_data.loginserver) || '';
 		const loginserver_authkey = trim(form_data.loginserver_authkey) || '';
@@ -177,7 +202,7 @@ methods.do_login = {
 					let parts = split(trline, ' ');
 					for (let part in parts) {
 						if (index(part, 'http') != -1) {
-							return { url: part };
+							return { success: true, url: part };
 						}
 					}
 				}
@@ -199,7 +224,7 @@ methods.do_logout = {
 		if (logout_result.code != 0) {
 			return { error: 'Failed to logout: ' + logout_result.stderr };
 		}
-		return { success: true };
+		return { success: true, message: 'Logged out.' };
 	}
 };
 
@@ -234,30 +259,25 @@ methods.get_subroutes = {
 methods.setup_firewall = {
 	call: function() {
 		try {
-			uci.load('tailscale');
-
-			uci.load('network');
 			uci.load('firewall');
 
-			let changed_network = false;
 			let changed_firewall = false;
+			let run_id = 0;
 
-			// 1. config Network Interface
-			let net_ts = uci.get('network', 'tailscale');
-			if (net_ts == null) {
-				uci.set('network', 'tailscale', 'interface');
-				uci.set('network', 'tailscale', 'proto', 'none');
-				uci.set('network', 'tailscale', 'device', 'tailscale0');
-				changed_network = true;
-			} else {
-				let current_dev = uci.get('network', 'tailscale', 'device');
-				if (current_dev != 'tailscale0') {
-					uci.set('network', 'tailscale', 'device', 'tailscale0');
-					changed_network = true;
-				}
-			}
+			// A previous run that failed or was killed left the configuration
+			// committed but not applied, so its UCI diff is gone and a second
+			// click would otherwise report "already configured" while nothing
+			// took effect. This marker is written before the commit and
+			// removed only by a worker that finished the reload.
+			const PENDING = '/var/run/tailscale-fwsetup.pending';
+			let pending = access(PENDING);
 
-			// 2. config Firewall Zone
+			// Bind the firewall zone directly to the tun device. Creating a
+			// proto-none network interface would let netifd take ownership of
+			// tailscale0 and erase tailscaled's addresses and routes on reload.
+			// Leave existing network-based configurations untouched. The worker
+			// only reloads the firewall, so netifd does not clear their state.
+			// 1. config Firewall Zone
 			let ts_zone_section = null;
 			let fwd_lan_to_ts = false;
 			let fwd_ts_to_lan = false;
@@ -279,35 +299,52 @@ methods.setup_firewall = {
 				uci.set('firewall', zid, 'forward', 'ACCEPT');
 				uci.set('firewall', zid, 'masq', '1');
 				uci.set('firewall', zid, 'mtu_fix', '1');
-				uci.set('firewall', zid, 'network', ['tailscale']);
+				uci.set('firewall', zid, 'device', ['tailscale0']);
 				changed_firewall = true;
 			} else {
-				let nets = uci.get('firewall', ts_zone_section, 'network');
-				let net_list = [];
-				let has_ts_net = false;
+				let devices = uci.get('firewall', ts_zone_section, 'device');
+				let has_ts_device = false;
 
-				if (type(nets) == 'array') {
-					net_list = nets;
-				} else if (type(nets) == 'string') {
-					net_list = [nets];
-				}
+				if (type(devices) == 'string')
+					devices = [devices];
 
-				// check if 'tailscale' is already in the list
-				for (let n in net_list) {
-					if (n == 'tailscale') {
-						has_ts_net = true;
-						break;
+				if (type(devices) == 'array') {
+					for (let d in devices) {
+						if (d == 'tailscale0') {
+							has_ts_device = true;
+							break;
+						}
 					}
 				}
 
-				if (!has_ts_net) {
-					push(net_list, 'tailscale');
-					uci.set('firewall', ts_zone_section, 'network', net_list);
-					changed_firewall = true;
+				// A device-based zone is already safe. Do not reintroduce the
+				// network reference when the button is clicked again.
+				if (!has_ts_device) {
+					let nets = uci.get('firewall', ts_zone_section, 'network');
+					let net_list = [];
+					let has_ts_net = false;
+
+					if (type(nets) == 'array') {
+						net_list = nets;
+					} else if (type(nets) == 'string') {
+						net_list = [nets];
+					}
+
+					for (let n in net_list) {
+						if (n == 'tailscale') {
+							has_ts_net = true;
+							break;
+						}
+					}
+
+					if (!has_ts_net) {
+						uci.set('firewall', ts_zone_section, 'device', ['tailscale0']);
+						changed_firewall = true;
+					}
 				}
 			}
 
-			// 3. config Forwarding
+			// 2. config Forwarding
 			if (!fwd_lan_to_ts) {
 				let fid = uci.add('firewall', 'forwarding');
 				uci.set('firewall', fid, 'src', 'lan');
@@ -335,24 +372,70 @@ methods.setup_firewall = {
 				changed_firewall = true;
 			}
 
-			// 4. save
-			if (changed_network) {
-				uci.save('network');
-				uci.commit('network');
-				exec('/etc/init.d/network reload');
+			// 3. save and hand the reload to a background worker
+			//
+			// Reloading the firewall synchronously here can tear down the
+			// connection carrying this very request. The worker records its
+			// progress in /var/run/tailscale-fwsetup.status and the UI polls it.
+			if (changed_firewall) {
+				// Written before the commit: if anything below fails, the
+				// configuration is already committed and only the reload is
+				// missing, which is exactly what the marker records.
+				if (writefile(PENDING, '1\n') == null) {
+					return { error: 'Cannot write the firewall pending marker in /var/run. The configuration was not changed.' };
+				}
+				pending = true;
 			}
 
 			if (changed_firewall) {
 				uci.save('firewall');
 				uci.commit('firewall');
-				exec('/etc/init.d/firewall reload');
+			}
+
+			if (pending) {
+				if (!access('/usr/libexec/tailscale-setup-firewall')) {
+					return { error: 'Firewall worker /usr/libexec/tailscale-setup-firewall is missing. Reinstall the package.' };
+				}
+
+				// The run id ties the polled result to this request, and the
+				// queued state replaces any previous result before the worker
+				// gets a chance to overwrite it. Without both, a poll arriving
+				// while the worker is still starting would read the previous
+				// run's "done" and report success for work that has not run.
+				// clock() returns [seconds, nanoseconds], not milliseconds, so
+				// fold it explicitly. Two clicks within the same second still
+				// get distinct ids; the temp file name carries the id as well,
+				// so concurrent writers cannot clobber each other's queued
+				// state through a shared fixed path.
+				let now = clock();
+				run_id = now[0] * 1000 + int(now[1] / 1000000);
+				let tmp = '/var/run/tailscale-fwsetup.status.tmp.' + run_id;
+				let st = writefile(tmp, 'queued\nstart\n\n' + run_id + '\n');
+				if (st == null || rename(tmp, '/var/run/tailscale-fwsetup.status') == null) {
+					// Without a writable status file the poll can never see a
+					// result, so say so instead of letting the UI wait it out.
+					// Drop the temp file we may have created, so a failed run
+					// leaves no stray state behind for the next poll.
+					unlink(tmp);
+					return { error: 'Cannot write the firewall status file in /var/run. The configuration was committed but not applied.' };
+				}
+
+				// The background shell exits immediately, so its status only
+				// tells us whether sh itself started. Anything the worker
+				// reports afterwards lands in the status file.
+				let spawn = exec('/bin/sh -c ' + shell_quote('/usr/libexec/tailscale-setup-firewall ' + run_id + ' >/dev/null 2>&1 &'));
+				if (spawn.code != 0) {
+					return { error: 'Failed to start the firewall worker: ' + join('\n', spawn.stdout) };
+				}
 			}
 
 			return {
 				success: true,
-				changed_network: changed_network,
+				changed_network: false,
 				changed_firewall: changed_firewall,
-				message: (changed_network || changed_firewall) ? 'Tailscale firewall/interface configuration applied.' : 'Tailscale firewall/interface already configured.'
+				job: pending ? 'running' : 'idle',
+				run_id: run_id,
+				message: pending ? 'Configuration committed, reloading firewall in the background.' : 'Tailscale firewall already configured.'
 			};
 
 		} catch (e) {
@@ -361,16 +444,90 @@ methods.setup_firewall = {
 	}
 };
 
+// Record that the user asked to disable the service.
+//
+// The actual stop happens in /etc/init.d/tailscale-settings on the reload
+// trigger, which runs right after rpcd commits and *before* it arms the LuCI
+// rollback timer. Stopping here would not survive a rollback: rpcd restores
+// the config files but never restarts a daemon it did not stop, so the user
+// would end up with service_enabled=1 and a dead tunnel. The request file is
+// dropped by the reload handler as soon as the config says enabled again.
+methods.set_service_enabled = {
+	args: { enabled: '' },
+	call: function(request) {
+		let enabled = request?.args?.enabled;
+		if (enabled != '0' && enabled != '1') {
+			return { error: 'Invalid enabled value, expected 0 or 1.' };
+		}
+
+		if (enabled == '1') {
+			let r = exec('rm -f /var/run/tailscale-settings/disable-requested');
+			if (r.code != 0) {
+				return { error: 'Failed to clear the disable request: ' + join('\n', r.stdout) };
+			}
+			return { success: true, armed: false };
+		}
+
+		// No daemon probe here: get_status shells out to 'tailscale status'
+		// and would delay the apply for nothing. A request armed on a box
+		// without the tailscale package is simply ignored by the reload
+		// handler, which bails out when the init script is missing.
+		let r = exec('mkdir -p /var/run/tailscale-settings && touch /var/run/tailscale-settings/disable-requested');
+		if (r.code != 0) {
+			return { error: 'Failed to arm the disable request: ' + join('\n', r.stdout) };
+		}
+
+		return { success: true, armed: true };
+	}
+};
+
+// Result of the last background firewall setup job.
+//
+// Read here rather than in the browser so the ACL needs no file rights: the
+// ucode plugin runs as root and rpcd only enforces path ACLs on the file
+// ubus object.
+methods.get_firewall_status = {
+	call: function() {
+		let path = '/var/run/tailscale-fwsetup.status';
+		if (!access(path)) {
+			return { success: true, state: 'idle', step: '', message: '', run_id: 0 };
+		}
+		try {
+			let raw = readfile(path);
+			if (raw == null) {
+				return { success: true, state: 'idle', step: '', message: '', run_id: 0 };
+			}
+			let lines = split(rtrim(raw, '\n'), '\n');
+			return {
+				success: true,
+				state: lines[0] || 'unknown',
+				step: lines[1] || '',
+				message: lines[2] || '',
+				// the run id is always the last line, so a message that somehow
+				// still contains a newline cannot shift it into line 3
+				run_id: int(lines[length(lines) - 1]) || 0
+			};
+		} catch (e) {
+			return { success: true, state: 'unknown', step: '', message: 'Unreadable job state: ' + e, run_id: 0 };
+		}
+	}
+};
+
 methods.get_logs = {
 	args: { lines: 200 },
 	call: function(request) {
 		let lines = int(request?.args?.lines) || 200;
-		let cmd = 'logread -l ' + lines + ' 2>/dev/null | grep -i -E "tailscale" || true';
+		if (lines < 1) lines = 200;
+		if (lines > 1000) lines = 1000;
+		// Filter first, then take the tail: logread -l would only hand the last
+		// N lines of every daemon to grep, so a busy box hides the tailscale
+		// records entirely and the log page claims there is nothing to show.
+		let cmd = 'logread 2>/dev/null | grep -i -E "tailscale" | tail -n ' + lines;
 		let result = exec(cmd);
 		if (result.code == 0) {
-			return { logs: result.stdout };
+			return { success: true, logs: result.stdout };
 		}
-		return { logs: [], error: join(' ', result.stderr) };
+		return { success: false, logs: [], error: join(' ', result.stderr) };
 	}
 };
 
