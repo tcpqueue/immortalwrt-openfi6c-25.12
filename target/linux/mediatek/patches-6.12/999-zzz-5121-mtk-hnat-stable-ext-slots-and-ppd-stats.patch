@@ -1,0 +1,750 @@
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -14,6 +14,7 @@
+ #define NF_HNAT_H
+ 
+ #include <linux/debugfs.h>
++#include <linux/percpu.h>
+ #include <linux/string.h>
+ #include <linux/if.h>
+ #include <linux/if_ether.h>
+@@ -1071,6 +1072,19 @@
+ 
+ extern bool hnat_rawip;
+ 
++/* Bits 5:0 carry a one-based slot. Bit 6 changes on each attachment.
++ * Slot zero is reserved for MAP-E; bit 7 of act_dp belongs to the driver.
++ */
++#define HNAT_EXT_GENERATION BIT(6)
++#define HNAT_MAPE_ID HNAT_EXT_GENERATION
++
++struct extdev_entry {
++	char name[IFNAMSIZ];
++	struct net_device *dev;
++	u8 id;
++	bool permanent;
++};
++
+ struct mtk_hnat {
+ 	struct device *dev;
+ 	struct mtk_eth *eth;
+@@ -1117,7 +1131,9 @@
+ 	struct net_device *g_ppdev;
+ 	struct net_device *g_wandev;
+ 	struct net_device *wifi_hook_if[MAX_IF_NUM];
+-	struct extdev_entry *ext_if[MAX_EXT_DEVS];
++	struct extdev_entry ext_if[MAX_EXT_DEVS];
++	spinlock_t ext_lock;
++	u8 ext_count;
+ 	const char *ext_if_prefix[MAX_EXT_PREFIX_NUM];
+ 	struct timer_list hnat_sma_build_entry_timer;
+ 	struct timer_list hnat_reset_timestamp_timer;
+@@ -1146,11 +1162,6 @@
+ 	u16 hash;
+ };
+ 
+-struct extdev_entry {
+-	char name[IFNAMSIZ];
+-	struct net_device *dev;
+-};
+-
+ struct tcpudphdr {
+ 	__be16 src;
+ 	__be16 dst;
+@@ -1470,6 +1481,30 @@
+ 
+ #define UDF_PINGPONG_IFIDX GENMASK(6, 0)
+ 
++enum hnat_usb_counter {
++	HNAT_USB_RAW_RX,
++	HNAT_USB_RAW_TX,
++	HNAT_USB_RAW_FALLBACK,
++	HNAT_USB_PPD_TX,
++	HNAT_USB_PPD_BUSY,
++	HNAT_USB_PPD_VALIDATE_FAIL,
++	HNAT_USB_PPD_ERROR,
++	HNAT_USB_LOOKUP_MISS,
++	HNAT_USB_EXT_FULL,
++	HNAT_USB_COUNTERS
++};
++
++struct hnat_usb_stats {
++	u64 counter[HNAT_USB_COUNTERS];
++};
++
++DECLARE_PER_CPU(struct hnat_usb_stats, hnat_usb_stats);
++
++static inline void hnat_usb_count(enum hnat_usb_counter id)
++{
++	this_cpu_inc(hnat_usb_stats.counter[id]);
++}
++
+ #define HQOS_FLAG(dev, skb, qid)				\
+ 	((IS_HQOS_UL_MODE && IS_WAN(dev)) ||			\
+ 	 (IS_HQOS_DL_MODE && IS_LAN_GRP(dev)) ||		\
+@@ -1563,8 +1598,6 @@
+ 				  const struct net_device *dev,
+ 				  int fill_inner_info);
+ extern void foe_clear_crypto_entry(u32 cdrt_idx);
+-int ext_if_add(struct extdev_entry *ext_entry);
+-int ext_if_del(struct extdev_entry *ext_entry);
+ void cr_set_bits(void __iomem *reg, u32 bs);
+ void cr_clr_bits(void __iomem *reg, u32 bs);
+ void cr_set_field(void __iomem *reg, u32 field, u32 val);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -1593,12 +1593,10 @@
+ 	int i;
+ 	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
++	for (i = 0; i < hnat_priv->ext_count; i++) {
++		ext_entry = &hnat_priv->ext_if[i];
+ 		if (ext_entry->dev)
+ 			dev_put(ext_entry->dev);
+-		ext_if_del(ext_entry);
+-		kfree(ext_entry);
+ 	}
+ 
+ 	if (hnat_priv->g_ppdev)
+@@ -1914,20 +1912,17 @@
+ 	if (err)
+ 		goto err_out2;
+ 
++	spin_lock_init(&hnat_priv->ext_lock);
+ 	prop = of_find_property(np, "ext-devices", NULL);
+ 	for (name = of_prop_next_string(prop, NULL); name;
+-	     name = of_prop_next_string(prop, name), index++) {
+-		ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
+-		if (!ext_entry) {
+-			err = -ENOMEM;
++	     name = of_prop_next_string(prop, name)) {
++		if (hnat_priv->ext_count == MAX_EXT_DEVS) {
++			err = -ENOSPC;
+ 			goto err_out1;
+ 		}
+-		strncpy(ext_entry->name, (char *)name, IFNAMSIZ - 1);
+-		ext_if_add(ext_entry);
+-	}
+-
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
++		ext_entry = &hnat_priv->ext_if[hnat_priv->ext_count++];
++		strscpy(ext_entry->name, name, IFNAMSIZ);
++		ext_entry->permanent = true;
+ 		dev_info(&pdev->dev, "ext devices = %s\n", ext_entry->name);
+ 	}
+ 
+@@ -2013,11 +2008,6 @@
+ 		hnat_stop(i);
+ err_out1:
+ 	hnat_deinit_debugfs(hnat_priv);
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		ext_if_del(ext_entry);
+-		kfree(ext_entry);
+-	}
+ err_out2:
+ 	for (i = 0; i < MAX_PPE_NUM; i++)
+ 		mtk_set_ppe_pse_port_state(i, false);
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_debugfs.c
+@@ -29,6 +29,35 @@
+ #include "../mtk_eth_soc.h"
+ #include "../mtk_eth_dbg.h"
+ 
++DEFINE_PER_CPU(struct hnat_usb_stats, hnat_usb_stats);
++
++static int usb_stats_show(struct seq_file *m, void *unused)
++{
++	static const char * const names[HNAT_USB_COUNTERS] = {
++		[HNAT_USB_RAW_RX] = "raw_rx",
++		[HNAT_USB_RAW_TX] = "raw_tx",
++		[HNAT_USB_RAW_FALLBACK] = "raw_fallback",
++		[HNAT_USB_PPD_TX] = "ppd_tx",
++		[HNAT_USB_PPD_BUSY] = "ppd_busy",
++		[HNAT_USB_PPD_VALIDATE_FAIL] = "ppd_validate_fail",
++		[HNAT_USB_PPD_ERROR] = "ppd_error",
++		[HNAT_USB_LOOKUP_MISS] = "lookup_miss",
++		[HNAT_USB_EXT_FULL] = "ext_full",
++	};
++	int cpu, id;
++
++	for (id = 0; id < HNAT_USB_COUNTERS; id++) {
++		u64 total = 0;
++
++		for_each_possible_cpu(cpu)
++			total += READ_ONCE(per_cpu(hnat_usb_stats, cpu).counter[id]);
++		seq_printf(m, "%s %llu\n", names[id], (unsigned long long)total);
++	}
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(usb_stats);
++
+ int dbg_entry_state = BIND;
+ typedef int (*debugfs_write_func)(int par1);
+ int debug_level;
+@@ -2588,16 +2617,17 @@
+ 
+ static int hnat_ext_show(struct seq_file *m, void *private)
+ {
++	struct net_device *dev;
+ 	int i;
+-	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->dev)
++	rcu_read_lock();
++	for (i = 0; i < READ_ONCE(hnat_priv->ext_count); i++) {
++		dev = smp_load_acquire(&hnat_priv->ext_if[i].dev);
++		if (dev)
+ 			seq_printf(m, "ext devices [%d] = %s  (dev=%p, ifindex=%d)\n",
+-				   i, ext_entry->name, ext_entry->dev,
+-				   ext_entry->dev->ifindex);
++				   i, dev->name, dev, dev->ifindex);
+ 	}
++	rcu_read_unlock();
+ 
+ 	return 0;
+ }
+@@ -4464,6 +4494,7 @@
+ 	}
+ 
+ 	debugfs_create_file("all_entry", 0444, root, h, &hnat_debug_fops);
++	debugfs_create_file("usb_stats", 0444, root, h, &usb_stats_fops);
+ 	debugfs_create_file("external_interface", 0444, root, h,
+ 			    &hnat_ext_fops);
+ 	debugfs_create_file("whnat_interface", 0444, root, h,
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -108,65 +108,50 @@
+ 	return 0;
+ }
+ 
+-static inline int get_ext_device_number(void)
+-{
+-	int i, number = 0;
+-
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++)
+-		number += 1;
+-	return number;
+-}
+-
+-static inline int find_extif_from_devname(const char *name)
++/* Never put a Linux ifindex into a seven-bit PPE field. The same token
++ * travels in the private learning VLAN and in the bound flow's act_dp.
++ * Slots are never compacted. The notifier clears bindings on device down;
++ * a generation bit also rejects packets still in the return queue.
++ */
++static inline u8 get_index_from_dev(const struct net_device *dev)
+ {
++	struct extdev_entry *slot;
+ 	int i;
+-	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (!strcmp(name, ext_entry->name))
+-			return 1;
+-	}
+-	return 0;
+-}
++	if (!dev)
++		return 0;
+ 
+-static inline int get_index_from_dev(const struct net_device *dev)
+-{
+-	int i;
+-	struct extdev_entry *ext_entry;
++	for (i = 0; i < READ_ONCE(hnat_priv->ext_count); i++) {
++		slot = &hnat_priv->ext_if[i];
++		if (smp_load_acquire(&slot->dev) == dev) {
++			u8 id = READ_ONCE(slot->id);
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (dev == ext_entry->dev)
+-			return ext_entry->dev->ifindex;
++			return READ_ONCE(slot->dev) == dev ? id : 0;
++		}
+ 	}
+ 	return 0;
+ }
+ 
+-static inline struct net_device *get_dev_from_index(int index)
++static inline struct net_device *get_dev_from_index(unsigned int index)
+ {
+-	int i;
+-	struct extdev_entry *ext_entry;
+-	struct net_device *dev = 0;
++	unsigned int n = index & MAX_EXT_DEVS;
++	struct extdev_entry *slot;
++	struct net_device *dev;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->dev && index == ext_entry->dev->ifindex) {
+-			dev = ext_entry->dev;
+-			break;
+-		}
+-	}
+-	return dev;
++	if (!n || index > UDF_PINGPONG_IFIDX)
++		return NULL;
++
++	slot = &hnat_priv->ext_if[n - 1];
++	dev = smp_load_acquire(&slot->dev);
++	return READ_ONCE(slot->id) == index ? dev : NULL;
+ }
+ 
+ static inline struct net_device *get_wandev_from_index(int index)
+ {
+-	if (!hnat_priv->g_wandev)
+-		hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
++	if (index != HNAT_MAPE_ID || !mape_toggle)
++		return NULL;
+ 
+-	if (hnat_priv->g_wandev && hnat_priv->g_wandev->ifindex == index)
+-		return hnat_priv->g_wandev;
+-	return NULL;
++	return READ_ONCE(hnat_priv->g_wandev);
+ }
+ 
+ static inline bool extif_prefix_match(const char *name)
+@@ -183,92 +168,69 @@
+ 	return false;
+ }
+ 
+-static inline int extif_set_dev(struct net_device *dev)
++static bool extif_set_dev(struct net_device *dev, bool wifi)
+ {
+-	int i;
+-	struct extdev_entry *ext_entry;
+-
+-	/* find from existing ext_if first */
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (!strcmp(dev->name, ext_entry->name)) {
+-			if (ext_entry->dev)
+-				return -1;
+-
+-			dev_hold(dev);
+-			ext_entry->dev = dev;
+-			pr_info("%s(%s)\n", __func__, dev->name);
+-
+-			return ext_entry->dev->ifindex;
++	struct mtk_hnat *h = hnat_priv;
++	struct extdev_entry *slot;
++	bool registered = false;
++	int i, free = -1;
++
++	spin_lock_bh(&h->ext_lock);
++	for (i = 0; i < h->ext_count; i++) {
++		slot = &h->ext_if[i];
++		if (slot->dev == dev) {
++			registered = true;
++			goto out;
++		}
++		if (slot->permanent && !strcmp(dev->name, slot->name)) {
++			if (slot->dev)
++				goto out;
++			goto attach;
+ 		}
++		if (!slot->permanent && !slot->dev && free < 0)
++			free = i;
+ 	}
+ 
+-	/* fallback to match rules */
+-	if (extif_prefix_match(dev->name)) {
+-		/* filter GMACs */
+-		struct device_node *np = dev_of_node(&dev->dev);
+-		if (np && of_device_is_compatible(np, "mediatek,eth-mac"))
+-			return -1;
+-
+-		ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
+-		if (!ext_entry)
+-			return -1;
+-
+-		strscpy(ext_entry->name, dev->name, IFNAMSIZ);
+-		dev_hold(dev);
+-		ext_entry->dev = dev;
+-		ext_if_add(ext_entry);
++	if (!wifi && (!extif_prefix_match(dev->name) ||
++		      of_device_is_compatible(dev_of_node(&dev->dev), "mediatek,eth-mac")))
++		goto out;
+ 
+-		pr_info("%s: prefix match (%s)\n", __func__, dev->name);
+-		return dev->ifindex;
++	if (free >= 0)
++		i = free;
++	if (i >= MAX_EXT_DEVS) {
++		hnat_usb_count(HNAT_USB_EXT_FULL);
++		goto out;
+ 	}
+ 
+-	return -1;
++	slot = &h->ext_if[i];
++attach:
++	dev_hold(dev);
++	WRITE_ONCE(slot->id, (i + 1) | (~slot->id & HNAT_EXT_GENERATION));
++	smp_store_release(&slot->dev, dev);
++	if (i == h->ext_count)
++		WRITE_ONCE(h->ext_count, i + 1);
++	registered = true;
++out:
++	spin_unlock_bh(&h->ext_lock);
++	return registered;
+ }
+ 
+-static inline int extif_put_dev(struct net_device *dev)
++static bool extif_put_dev(struct net_device *dev)
+ {
++	struct mtk_hnat *h = hnat_priv;
+ 	int i;
+-	struct extdev_entry *ext_entry;
+ 
+-	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+-		ext_entry = hnat_priv->ext_if[i];
+-		if (ext_entry->dev == dev) {
+-			ext_entry->dev = NULL;
++	spin_lock_bh(&h->ext_lock);
++	for (i = 0; i < h->ext_count; i++) {
++		if (h->ext_if[i].dev == dev) {
++			WRITE_ONCE(h->ext_if[i].dev, NULL);
++			spin_unlock_bh(&h->ext_lock);
+ 			dev_put(dev);
+-			pr_info("%s(%s)\n", __func__, dev->name);
+-
+-			return 0;
+-		}
+-	}
+-
+-	return -1;
+-}
+-
+-int ext_if_add(struct extdev_entry *ext_entry)
+-{
+-	int len = get_ext_device_number();
+-
+-	if (len < MAX_EXT_DEVS)
+-		hnat_priv->ext_if[len++] = ext_entry;
+-
+-	return len;
+-}
+-
+-int ext_if_del(struct extdev_entry *ext_entry)
+-{
+-	int i, j;
+-
+-	for (i = 0; i < MAX_EXT_DEVS; i++) {
+-		if (hnat_priv->ext_if[i] == ext_entry) {
+-			for (j = i; hnat_priv->ext_if[j] && j < MAX_EXT_DEVS - 1; j++)
+-				hnat_priv->ext_if[j] = hnat_priv->ext_if[j + 1];
+-			hnat_priv->ext_if[j] = NULL;
+-			break;
++			return true;
+ 		}
+ 	}
+-
+-	return i;
++	spin_unlock_bh(&h->ext_lock);
++	return false;
+ }
+ 
+ bool hnat_flow_entry_match(struct foe_entry *entry, struct foe_entry *data)
+@@ -456,6 +418,7 @@
+ 			    void *ptr)
+ {
+ 	struct net_device *dev;
++	bool ext;
+ 
+ 	dev = netdev_notifier_info_to_dev(ptr);
+ 
+@@ -463,7 +426,7 @@
+ 	case NETDEV_UP:
+ 		gmac_ppe_fwd_enable(dev);
+ 
+-		extif_set_dev(dev);
++		extif_set_dev(dev, false);
+ 
+ 		break;
+ 	case NETDEV_CHANGE:
+@@ -480,14 +443,13 @@
+ 		foe_clear_ethdev_bind_entries(dev);
+ 		break;
+ 	case NETDEV_GOING_DOWN:
+-		if (!get_wifi_hook_if_index_from_dev(dev))
+-			extif_put_dev(dev);
++		ext = get_wifi_hook_if_index_from_dev(dev) || extif_put_dev(dev);
+ 
+ 		if (mcast_hook_toggle)
+ 			hnat_mcast_ifdown_handle(dev->ifindex);
+ 
+ 		if (!IS_LAN_GRP(dev) && !IS_WAN(dev) &&
+-		    !find_extif_from_devname(dev->name) &&
++		    !ext &&
+ 		    !dev->netdev_ops->ndo_flow_offload_check)
+ 			break;
+ 
+@@ -950,6 +912,7 @@
+ 	return 0; /* dev_queue_xmit consumed the skb, even on error */
+ }
+ 
++/* Always consumes skb, including stopped queues and failed validation. */
+ static int hnat_ppd_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct sk_buff *orig_skb = skb;
+@@ -959,6 +922,7 @@
+ 	int ret;
+ 
+ 	if (unlikely(!dev || !netif_running(dev) || !dev->real_num_tx_queues)) {
++		hnat_usb_count(HNAT_USB_PPD_ERROR);
+ 		kfree_skb(skb);
+ 		return -ENETDOWN;
+ 	}
+@@ -969,12 +933,14 @@
+ 	skb_set_queue_mapping(skb, queue);
+ 
+ 	skb = validate_xmit_skb_list(skb, dev, &again);
+-	if (unlikely(skb != orig_skb || again)) {
++	if (unlikely(skb != orig_skb || again || skb->next)) {
++		hnat_usb_count(HNAT_USB_PPD_VALIDATE_FAIL);
+ 		kfree_skb_list(skb);
+ 		return -ENOMEM;
+ 	}
+ 
+ 	if (unlikely(dev_xmit_recursion())) {
++		hnat_usb_count(HNAT_USB_PPD_ERROR);
+ 		kfree_skb(skb);
+ 		return -ENETDOWN;
+ 	}
+@@ -993,17 +959,31 @@
+ 	local_bh_enable();
+ 
+ 	if (unlikely(!dev_xmit_complete(ret))) {
++		hnat_usb_count(HNAT_USB_PPD_BUSY);
+ 		kfree_skb(skb);
+-		return -ENETDOWN;
++		return -EBUSY;
++	}
++	if (unlikely(ret != NETDEV_TX_OK)) {
++		hnat_usb_count(HNAT_USB_PPD_ERROR);
++		return -EIO;
+ 	}
+ 
++	hnat_usb_count(HNAT_USB_PPD_TX);
+ 	return 0;
+ }
+ 
+ static unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_device *in,
+ 				      const char *func)
+ {
+-	if (hnat_priv->g_ppdev && hnat_priv->g_ppdev->flags & IFF_UP) {
++	struct net_device *ppd = READ_ONCE(hnat_priv->g_ppdev);
++	u8 id = get_index_from_dev(in);
++
++	if (unlikely(!id)) {
++		hnat_usb_count(HNAT_USB_LOOKUP_MISS);
++		return -1;
++	}
++
++	if (ppd && ppd->flags & IFF_UP) {
+ 		u16 vlan_proto;
+ 		u16 vlan_id = 0;
+ 		u16 vlan_tci;
+@@ -1015,7 +995,7 @@
+ 		if (raw) {
+ 			struct ethhdr *eth = (struct ethhdr *)skb->data;
+ 
+-			hnat_rawip_l2(eth->h_dest, eth->h_source, hnat_priv->g_ppdev, in);
++			hnat_rawip_l2(eth->h_dest, eth->h_source, ppd, in);
+ 			eth->h_proto = skb->protocol;
+ 			skb_reset_mac_header(skb);
+ 			skb_reset_mac_len(skb);
+@@ -1031,17 +1011,16 @@
+ 
+ 		/*set where we come from*/
+ 		skb->vlan_proto = htons(ETH_P_8021Q);
+-		skb->vlan_tci =
+-			(VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK));
++		skb->vlan_tci = VLAN_CFI_MASK | id;
+ 		vlan_proto = ntohs(skb->vlan_proto);
+ 		vlan_tci = skb->vlan_tci;
+-		ret = hnat_ppd_xmit(skb, hnat_priv->g_ppdev);
++		ret = hnat_ppd_xmit(skb, ppd);
+ 		if (!ret && raw)
+ 			hnat_usb_count(HNAT_USB_RAW_RX);
+ 		if (!ret && debug_level >= 7) {
+ 			trace_printk("%s: vlan_prot=0x%x, vlan_tci=%x, in->name=%s, skb->dev->name=%s\n",
+ 				     __func__, vlan_proto, vlan_tci,
+-				     in->name, hnat_priv->g_ppdev->name);
++				     in->name, ppd->name);
+ 			trace_printk("%s: called from %s successfully\n", __func__, func);
+ 		}
+ 		return 0;
+@@ -1143,28 +1122,21 @@
+ 
+ 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+ 
+-	if (IS_IPV4_GRP(entry))
++	if (IS_IPV4_GRP(entry) || IS_L2_BRIDGE(entry))
+ 		index = entry->ipv4_hnapt.act_dp & UDF_PINGPONG_IFIDX;
+ 	else
+ 		index = entry->ipv6_5t_route.act_dp & UDF_PINGPONG_IFIDX;
+ 
+ 	dev = get_dev_from_index(index);
+-	if (!dev) {
+-		if (debug_level >= 7)
+-			trace_printk("%s: called from %s. Get wifi interface fail\n",
+-				     __func__, func);
+-		return 0;
+-	}
+-
++	if (unlikely(!dev))
++		goto no_ext;
+ 	skb->dev = dev;
+ 
+ 	if (IS_HQOS_MODE && eth_hdr(skb)->h_proto == HQOS_MAGIC_TAG) {
+-		skb = skb_unshare(skb, GFP_ATOMIC);
+-		if (!skb)
+-			return NF_ACCEPT;
+-
+-		if (unlikely(!pskb_may_pull(skb, VLAN_HLEN)))
+-			return NF_ACCEPT;
++		/* Do not replace or consume the caller's skb on the drop path. */
++		if (unlikely(!pskb_may_pull(skb, VLAN_HLEN) ||
++			     skb_cow_head(skb, skb_headroom(skb))))
++			return -1;
+ 
+ 		skb_pull_rcsum(skb, VLAN_HLEN);
+ 
+@@ -1175,16 +1147,14 @@
+ 	if (dev->type != ARPHRD_ETHER)
+ 		return hnat_rawip_xmit(skb, dev);
+ 
+-	if (skb->dev) {
+-		skb_set_network_header(skb, 0);
+-		skb_push(skb, ETH_HLEN);
+-		dev_queue_xmit(skb);
+-		if (debug_level >= 7)
+-			trace_printk("%s: called from %s successfully\n", __func__,
+-				     func);
+-		return 0;
+-	}
++	skb_set_network_header(skb, 0);
++	skb_push(skb, ETH_HLEN);
++	dev_queue_xmit(skb);
++	if (debug_level >= 7)
++		trace_printk("%s: called from %s successfully\n", __func__, func);
++	return 0;
+ 
++no_ext:
+ 	if (mape_toggle) {
+ 		/* Add ipv6 header mape for lan/wlan -->wan */
+ 		dev = get_wandev_from_index(index);
+@@ -1204,17 +1174,10 @@
+ 		}
+ 	}
+ 
+-	/*if external devices is down, invalidate related ppe entry*/
+-	if (entry_hnat_is_bound(entry)) {
+-		entry->bfib1.state = INVALID;
+-		if (IS_IPV4_GRP(entry))
+-			entry->ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+-		else
+-			entry->ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
+-
+-		/* clear HWNAT cache */
+-		hnat_cache_clr(skb_hnat_ppe(skb));
+-	}
++	/* The notifier clears the old bindings; a late packet must not
++	 * invalidate a new owner of the same hardware hash.
++	 */
++	hnat_usb_count(HNAT_USB_LOOKUP_MISS);
+ 	if (debug_level >= 7)
+ 		trace_printk("%s: called from %s fail, index=%x\n", __func__,
+ 			     func, index);
+@@ -1337,8 +1300,7 @@
+ 		set_to_ppe(skb);
+ 
+ 		skb->vlan_proto = htons(ETH_P_8021Q);
+-		skb->vlan_tci =
+-		(VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK));
++		skb->vlan_tci = VLAN_CFI_MASK | HNAT_MAPE_ID;
+ 
+ 		if (!hnat_priv->g_ppdev)
+ 			hnat_priv->g_ppdev = dev_get_by_name(&init_net, hnat_priv->ppd);
+@@ -3299,10 +3261,16 @@
+ 			gmac = NR_PDMA_PORT;
+ 			/* Set act_dp = wan_dev */
+ 			entry.ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+-			entry.ipv4_hnapt.act_dp |= dev->ifindex & UDF_PINGPONG_IFIDX;
++			entry.ipv4_hnapt.act_dp |= HNAT_MAPE_ID;
+ 		}
+ 	} else if (IS_EXT(dev) && (FROM_GE_PPD(skb) || FROM_GE_LAN_GRP(skb) ||
+ 		   FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb) || FROM_WED(skb) || FROM_EXT(skb))) {
++		u8 id = get_index_from_dev(dev);
++
++		if (unlikely(!id)) {
++			hnat_usb_count(HNAT_USB_LOOKUP_MISS);
++			return -1;
++		}
+ 		if (!hnat_priv->data->whnat && IS_GMAC1_MODE) {
+ 			entry.bfib1.vpm = 1;
+ 			entry.bfib1.vlan_layer = 1;
+@@ -3322,10 +3290,10 @@
+ 		gmac = NR_PDMA_PORT;
+ 		if (IS_IPV4_GRP(foe) || IS_L2_BRIDGE(foe)) {
+ 			entry.ipv4_hnapt.act_dp &= ~UDF_PINGPONG_IFIDX;
+-			entry.ipv4_hnapt.act_dp |= dev->ifindex & UDF_PINGPONG_IFIDX;
++			entry.ipv4_hnapt.act_dp |= id;
+ 		} else {
+ 			entry.ipv6_5t_route.act_dp &= ~UDF_PINGPONG_IFIDX;
+-			entry.ipv6_5t_route.act_dp |= dev->ifindex & UDF_PINGPONG_IFIDX;
++			entry.ipv6_5t_route.act_dp |= id;
+ 		}
+ 	} else {
+ 		gmac = -EINVAL;
+@@ -3969,8 +3937,7 @@
+ 
+ void mtk_ppe_dev_register_hook(struct net_device *dev)
+ {
+-	int i, number = 0;
+-	struct extdev_entry *ext_entry;
++	int i;
+ 
+ 	for (i = 1; i < MAX_IF_NUM; i++) {
+ 		if (hnat_priv->wifi_hook_if[i] == dev) {
+@@ -3982,28 +3949,9 @@
+ 
+ 	for (i = 1; i < MAX_IF_NUM; i++) {
+ 		if (!hnat_priv->wifi_hook_if[i]) {
+-			if (find_extif_from_devname(dev->name)) {
+-				extif_set_dev(dev);
+-				goto add_wifi_hook_if;
+-			}
+-
+-			number = get_ext_device_number();
+-			if (number >= MAX_EXT_DEVS) {
+-				pr_info("%s : extdev array is full. %s is not registered\n",
+-					__func__, dev->name);
++			if (!extif_set_dev(dev, true))
+ 				return;
+-			}
+-
+-			ext_entry = kzalloc(sizeof(*ext_entry), GFP_KERNEL);
+-			if (!ext_entry)
+-				return;
+-
+-			strncpy(ext_entry->name, dev->name, IFNAMSIZ - 1);
+-			dev_hold(dev);
+-			ext_entry->dev = dev;
+-			ext_if_add(ext_entry);
+ 
+-add_wifi_hook_if:
+ 			dev_hold(dev);
+ 			hnat_priv->wifi_hook_if[i] = dev;
+ 

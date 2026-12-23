@@ -1,0 +1,437 @@
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+index 7aeac991..3e1d37d9 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.c
+@@ -28,6 +28,10 @@
+ #include "hnat.h"
+ #include "hnat_api.h"
+ 
++bool hnat_rawip = true;
++module_param_named(rawip, hnat_rawip, bool, 0444);
++MODULE_PARM_DESC(rawip, "Use OpenFi 6C internal Ethernet framing for qmi_wwan raw IP");
++
+ struct mtk_hnat *hnat_priv;
+ static struct workqueue_struct *_hnat_roam_wq;
+ static struct delayed_work _hnat_flow_entry_teardown_work;
+@@ -1772,6 +1776,10 @@ static int hnat_probe(struct platform_device *pdev)
+ 
+ 	hnat_priv->data = (struct mtk_hnat_data *)match->data;
+ 
++	if (!of_machine_is_compatible("openfi,6c") &&
++	    !of_machine_is_compatible("openfi,6c1"))
++		hnat_rawip = false;
++
+ 	hnat_priv->dev = &pdev->dev;
+ 	np = hnat_priv->dev->of_node;
+ 
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+index 4c1a377b..0920f93e 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat.h
+@@ -1069,6 +1069,8 @@ struct pppoe_br_rule {
+ 	u16 sid;
+ };
+ 
++extern bool hnat_rawip;
++
+ struct mtk_hnat {
+ 	struct device *dev;
+ 	struct mtk_eth *eth;
+diff --git a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+index 91140eca..f3d22810 100644
+--- a/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
++++ b/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c
+@@ -15,6 +15,9 @@
+ #include <linux/netfilter_bridge.h>
+ #include <linux/netfilter_ipv6.h>
+ #include <linux/if_bridge.h>
++#include <linux/if_arp.h>
++#include <linux/unaligned.h>
++#include <net/gso.h>
+ 
+ #include <net/arp.h>
+ #include <net/dsfield.h>
+@@ -515,6 +518,12 @@ int nf_hnat_netdevice_event(struct notifier_block *unused, unsigned long event,
+ 		if (IS_RX_PPD(dev) && !g_rx_ppdev)
+ 			g_rx_ppdev = dev_get_by_name(&init_net, hnat_priv->rx_ppd);
+ 		break;
++	case NETDEV_CHANGEMTU:
++		/* Relearn with the new packet size limits before bypassing IP. */
++		if (hnat_rawip && ((dev->type == ARPHRD_NONE && IS_EXT(dev)) ||
++				   IS_LAN_GRP(dev) || netif_is_bridge_master(dev)))
++			foe_clear_all_bind_entries();
++		break;
+ 	case MTK_FE_RESET_NAT_DONE:
+ 		pr_info("[%s] HNAT driver starts to do warm init !\n", __func__);
+ 		hnat_warm_init();
+@@ -775,6 +784,172 @@ static void fix_skb_packet_type(struct sk_buff *skb, struct net_device *dev,
+ 	}
+ }
+ 
++/*
++ * qmi_wwan exports no Ethernet header in raw-IP mode. Only the internal
++ * PPD/PPE path needs one. Neither Linux IP forwarding nor USB sees it.
++ */
++static bool hnat_rawip_dev(const struct net_device *dev)
++{
++	const struct device *parent = dev->dev.parent;
++	const struct device_driver *driver = parent ? READ_ONCE(parent->driver) : NULL;
++
++	return hnat_rawip && dev->type == ARPHRD_NONE &&
++	       !dev->hard_header_len && !dev->addr_len &&
++	       (dev->flags & IFF_POINTOPOINT) && (dev->flags & IFF_NOARP) &&
++	       driver && !strcmp(driver->name, "qmi_wwan");
++}
++
++/* Use the local GMAC as DA on both internal CPU returns. The unicast
++ * pseudo-peer is local to the recirculation path and must not reach USB.
++ */
++static void hnat_rawip_l2(u8 *da, u8 *sa, const struct net_device *ppd,
++			  const struct net_device *raw)
++{
++	ether_addr_copy(da, ppd->dev_addr);
++	sa[0] = 0x02;
++	sa[1] = 0x51;
++	put_unaligned_be32(raw->ifindex, sa + 2);
++}
++
++/* Called at IP pre/postrouting before changing the skb. Unknown transports,
++ * tunnels, fragments and aggregates retain normal software routing.
++ */
++static bool hnat_rawip_flow(const struct sk_buff *skb, const struct net_device *dev)
++{
++	const struct ipv6hdr *ip6h;
++	const struct iphdr *iph;
++	u8 proto;
++
++	if (!hnat_rawip_dev(dev) || skb_network_offset(skb) ||
++	    skb_vlan_tag_present(skb) || skb_is_gso(skb) || skb->encapsulation ||
++	    skb->len > READ_ONCE(dev->mtu) || skb->len > ETH_DATA_LEN)
++		return false;
++
++	switch (skb->protocol) {
++	case htons(ETH_P_IP):
++		if (skb_headlen(skb) < sizeof(*iph))
++			return false;
++		iph = ip_hdr(skb);
++		if (iph->version != 4 || iph->ihl != 5 || ip_is_fragment(iph) ||
++		    ipv4_is_multicast(iph->daddr) || ipv4_is_lbcast(iph->daddr))
++			return false;
++		proto = iph->protocol;
++		break;
++	case htons(ETH_P_IPV6):
++		if (skb_headlen(skb) < sizeof(*ip6h))
++			return false;
++		ip6h = ipv6_hdr(skb);
++		if (ip6h->version != 6 || ipv6_addr_is_multicast(&ip6h->daddr))
++			return false;
++		proto = ip6h->nexthdr;
++		break;
++	default:
++		return false;
++	}
++	return proto == IPPROTO_TCP || proto == IPPROTO_UDP;
++}
++
++/* A small UDP packet cannot prove that subsequent datagrams will fit a
++ * smaller WAN MTU. TCP uses the negotiated MSS (fw4 clamps it on WAN).
++ */
++static bool hnat_rawip_mtu_ok(const struct sk_buff *skb, const struct net_device *out)
++{
++	const struct net_device *in;
++	u8 proto = skb->protocol == htons(ETH_P_IP) ? ip_hdr(skb)->protocol :
++						     ipv6_hdr(skb)->nexthdr;
++
++	if (proto == IPPROTO_TCP)
++		return true;
++
++	in = dev_get_by_index_rcu(dev_net(out), skb->skb_iif);
++	return in && READ_ONCE(in->mtu) <= READ_ONCE(out->mtu);
++}
++
++static bool hnat_ext_prepare(struct sk_buff *skb, const struct net_device *in)
++{
++	const struct net_device *rx = READ_ONCE(g_rx_ppdev);
++	bool raw = in->type != ARPHRD_ETHER;
++
++	/* A learning packet is already stamped with the PPE entry and reason. */
++	if (raw && is_from_extge(skb) && IS_SPACE_AVAILABLE_HEAD(skb) &&
++	    is_magic_tag_valid(skb))
++		return true;
++
++	if (!rx || !(rx->flags & IFF_UP) || skb_shared(skb) ||
++	    skb_shinfo(skb)->frag_list || (raw && !hnat_rawip_flow(skb, in)))
++		goto fallback;
++
++	/* A cloned raw-IP header needs a private copy before synthesizing L2. */
++	if ((raw || skb_headroom(skb) < FOE_INFO_LEN + ETH_HLEN) &&
++	    skb_cow(skb, FOE_INFO_LEN + ETH_HLEN))
++		goto fallback;
++
++	if (raw)
++		memset(skb_hnat_info(skb), 0, sizeof(struct hnat_desc));
++	skb_hnat_alg(skb) = 0;
++	skb_hnat_filled(skb) = 0;
++	skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
++	return true;
++
++fallback:
++	if (raw)
++		hnat_usb_count(HNAT_USB_RAW_FALLBACK);
++	return false;
++}
++
++/* After eth_type_trans() and VLAN removal data already points at L3.
++ * Strip any Ethernet minimum-frame padding before handing packets to USB.
++ */
++static int hnat_rawip_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	unsigned int len, hlen;
++	const struct ipv6hdr *ip6h;
++	const struct iphdr *iph;
++	int ret;
++
++	if (!hnat_rawip_dev(dev) || !pskb_may_pull(skb, sizeof(*iph)))
++		return -1;
++
++	skb_reset_network_header(skb);
++	iph = ip_hdr(skb);
++	if (iph->version == 4) {
++		hlen = iph->ihl * 4;
++		if (hlen != sizeof(*iph))
++			return -1;
++		len = ntohs(iph->tot_len);
++		skb->protocol = htons(ETH_P_IP);
++	} else if (iph->version == 6) {
++		if (!pskb_may_pull(skb, sizeof(*ip6h)))
++			return -1;
++		ip6h = ipv6_hdr(skb);
++		hlen = sizeof(*ip6h);
++		len = hlen + ntohs(ip6h->payload_len);
++		skb->protocol = htons(ETH_P_IPV6);
++	} else {
++		return -1;
++	}
++
++	if (len < hlen || len > skb->len)
++		return -1;
++
++	skb_set_transport_header(skb, hlen);
++	if (skb_is_gso(skb)) {
++		if (!skb_gso_validate_network_len(skb, READ_ONCE(dev->mtu)))
++			return -1;
++	} else if (len > READ_ONCE(dev->mtu) || pskb_trim_rcsum(skb, len)) {
++		return -1;
++	}
++
++	__vlan_hwaccel_clear_tag(skb);
++	skb_reset_mac_header(skb);
++	skb_reset_mac_len(skb);
++	skb->pkt_type = PACKET_HOST;
++	ret = dev_queue_xmit(skb);
++	if (!net_xmit_eval(ret))
++		hnat_usb_count(HNAT_USB_RAW_TX);
++	return 0; /* dev_queue_xmit consumed the skb, even on error */
++}
++
+ static int hnat_ppd_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct sk_buff *orig_skb = skb;
+@@ -832,16 +1007,26 @@ static unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_devi
+ 		u16 vlan_proto;
+ 		u16 vlan_id = 0;
+ 		u16 vlan_tci;
++		bool raw = in->type != ARPHRD_ETHER;
++		int ret;
+ 
+ 		skb_set_network_header(skb, 0);
+ 		skb_push(skb, ETH_HLEN);
++		if (raw) {
++			struct ethhdr *eth = (struct ethhdr *)skb->data;
++
++			hnat_rawip_l2(eth->h_dest, eth->h_source, hnat_priv->g_ppdev, in);
++			eth->h_proto = skb->protocol;
++			skb_reset_mac_header(skb);
++			skb_reset_mac_len(skb);
++		}
+ 		set_to_ppe(skb);
+ 
+ 		vlan_id = skb_vlan_tag_get_id(skb);
+ 		if (vlan_id) {
+ 			skb = vlan_insert_tag(skb, skb->vlan_proto, skb->vlan_tci);
+ 			if (!skb)
+-				return -1;
++				return 0; /* vlan_insert_tag has consumed it */
+ 		}
+ 
+ 		/*set where we come from*/
+@@ -850,8 +1035,10 @@ static unsigned int do_hnat_ext_to_ge(struct sk_buff *skb, const struct net_devi
+ 			(VLAN_CFI_MASK | (in->ifindex & VLAN_VID_MASK));
+ 		vlan_proto = ntohs(skb->vlan_proto);
+ 		vlan_tci = skb->vlan_tci;
+-		hnat_ppd_xmit(skb, hnat_priv->g_ppdev);
+-		if (debug_level >= 7) {
++		ret = hnat_ppd_xmit(skb, hnat_priv->g_ppdev);
++		if (!ret && raw)
++			hnat_usb_count(HNAT_USB_RAW_RX);
++		if (!ret && debug_level >= 7) {
+ 			trace_printk("%s: vlan_prot=0x%x, vlan_tci=%x, in->name=%s, skb->dev->name=%s\n",
+ 				     __func__, vlan_proto, vlan_tci,
+ 				     in->name, hnat_priv->g_ppdev->name);
+@@ -891,7 +1078,8 @@ static unsigned int do_hnat_ext_to_ge2(struct sk_buff *skb, const char *func)
+ 		if (ntohs(eth->h_proto) == ETH_P_8021Q) {
+ 			skb = skb_vlan_untag(skb);
+ 			if (unlikely(!skb))
+-				return -1;
++				return 0; /* skb_vlan_untag has consumed it */
++			eth = eth_hdr(skb);
+ 		}
+ 
+ 		if (IS_BOND(dev) &&
+@@ -904,7 +1092,15 @@ static unsigned int do_hnat_ext_to_ge2(struct sk_buff *skb, const char *func)
+ 			skb_set_hash(skb, skb_hnat_entry(skb) >> 1, PKT_HASH_TYPE_L4);
+ 
+ 		set_from_extge(skb);
+-		fix_skb_packet_type(skb, skb->dev, eth);
++		if (dev->type != ARPHRD_ETHER) {
++			/* Undo the synthetic L2 header before the second IP pass. */
++			skb_reset_network_header(skb);
++			skb_reset_mac_header(skb);
++			skb_reset_mac_len(skb);
++			skb->pkt_type = PACKET_HOST;
++		} else {
++			fix_skb_packet_type(skb, skb->dev, eth);
++		}
+ 		netif_rx(skb);
+ 		if (debug_level >= 7)
+ 			trace_printk("%s: called from %s successfully\n", __func__,
+@@ -976,6 +1172,9 @@ static unsigned int do_hnat_ge_to_ext(struct sk_buff *skb, const char *func)
+ 			2 * ETH_ALEN);
+ 	}
+ 
++	if (dev->type != ARPHRD_ETHER)
++		return hnat_rawip_xmit(skb, dev);
++
+ 	if (skb->dev) {
+ 		skb_set_network_header(skb, 0);
+ 		skb_push(skb, ETH_HLEN);
+@@ -1488,24 +1687,9 @@ mtk_hnat_ipv6_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 	if (!skb)
+ 		goto drop;
+ 
+-	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in))) {
+-		if (unlikely(!(g_rx_ppdev && g_rx_ppdev->flags & IFF_UP))) {
+-			if (debug_level >= 7)
+-				pr_debug("%s:from %s, but g_rx_ppdev not ready!", __func__, state->in->name);
+-			return NF_ACCEPT;
+-		}
+-
+-		if (unlikely(skb_shinfo(skb)->frag_list))
+-			return NF_ACCEPT;
+-
+-		if (unlikely(skb_headroom(skb) < (FOE_INFO_LEN + ETH_HLEN)) &&
+-			 unlikely(skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
+-			return NF_ACCEPT;
+-
+-		skb_hnat_alg(skb) = 0;
+-		skb_hnat_filled(skb) = 0;
+-		skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+-	}
++	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in)) &&
++	    !hnat_ext_prepare(skb, state->in))
++		return NF_ACCEPT;
+ 
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
+@@ -1620,24 +1804,9 @@ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 	if (!skb)
+ 		goto drop;
+ 
+-	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in))) {
+-		if (unlikely(!(g_rx_ppdev && g_rx_ppdev->flags & IFF_UP))) {
+-			if (debug_level >= 7)
+-				pr_debug("%s:from %s, but g_rx_ppdev not ready!", __func__, state->in->name);
+-			return NF_ACCEPT;
+-		}
+-
+-		if (unlikely(skb_shinfo(skb)->frag_list))
+-			return NF_ACCEPT;
+-
+-		if (unlikely(skb_headroom(skb) < (FOE_INFO_LEN + ETH_HLEN)) &&
+-			 unlikely(skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
+-			return NF_ACCEPT;
+-
+-		skb_hnat_alg(skb) = 0;
+-		skb_hnat_filled(skb) = 0;
+-		skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+-	}
++	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in)) &&
++	    !hnat_ext_prepare(skb, state->in))
++		return NF_ACCEPT;
+ 
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
+@@ -1818,24 +1987,9 @@ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
+ 	if (!skb)
+ 		goto drop;
+ 
+-	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in))) {
+-		if (unlikely(!(g_rx_ppdev && g_rx_ppdev->flags & IFF_UP))) {
+-			if (debug_level >= 7)
+-				pr_debug("%s:from %s, but g_rx_ppdev not ready!", __func__, state->in->name);
+-			return NF_ACCEPT;
+-		}
+-
+-		if (unlikely(skb_shinfo(skb)->frag_list))
+-			return NF_ACCEPT;
+-
+-		if (unlikely(skb_headroom(skb) < (FOE_INFO_LEN + ETH_HLEN)) &&
+-			 unlikely(skb_cow(skb, FOE_INFO_LEN + ETH_HLEN)))
+-			return NF_ACCEPT;
+-
+-		skb_hnat_alg(skb) = 0;
+-		skb_hnat_filled(skb) = 0;
+-		skb_hnat_magic_tag(skb) = HNAT_MAGIC_TAG;
+-	}
++	if (unlikely(!IS_WHNAT(state->in) && IS_EXT(state->in)) &&
++	    !hnat_ext_prepare(skb, state->in))
++		return NF_ACCEPT;
+ 
+ 	if (!is_magic_tag_valid(skb))
+ 		return NF_ACCEPT;
+@@ -3405,8 +3559,9 @@ hnat_entry_bind:
+ 	if (mcast_hook_toggle && hnat_mcast_chk_blist(&entry))
+ 		return NF_ACCEPT;
+ 
+-	eth = eth_hdr(skb);
+-	if (mcast_hook_toggle && is_multicast_ether_addr(eth->h_dest)) {
++	eth = skb_mac_header_was_set(skb) && skb_mac_header_len(skb) >= ETH_HLEN ?
++	      eth_hdr(skb) : NULL;
++	if (mcast_hook_toggle && eth && is_multicast_ether_addr(eth->h_dest)) {
+ 		if (hnat_mcast_foe_bind_handle(eth->h_dest, skb_hnat_ppe(skb),
+ 			skb_hnat_entry(skb), &entry, skb->dev->ifindex))
+ 			return NF_ACCEPT;
+@@ -4405,7 +4560,22 @@ static unsigned int mtk_hnat_nf_post_routing(
+ 		if (fn && !mtk_hnat_accel_type(skb))
+ 			break;
+ 
+-		if (!fn) {
++		if (out->type != ARPHRD_ETHER && IS_EXT(out)) {
++			/* The internal CPU return needs L2 addresses, but there
++			 * is no ARP/ND neighbour on a raw-IP point-to-point WAN.
++			 */
++			const struct net_device *ppd = READ_ONCE(hnat_priv->g_ppdev);
++			const struct net_device *rx = READ_ONCE(g_rx_ppdev);
++
++			if (!fn || !hnat_rawip_flow(skb, out) || !ppd || !(ppd->flags & IFF_UP) ||
++			    !rx || !(rx->flags & IFF_UP) ||
++			    !(IS_IPV4_HNAPT(entry) || IS_IPV6_5T_ROUTE(entry)) ||
++			    !hnat_rawip_mtu_ok(skb, out)) {
++				hnat_usb_count(HNAT_USB_RAW_FALLBACK);
++				break;
++			}
++			hnat_rawip_l2(hw_path.eth_dest, hw_path.eth_src, ppd, out);
++		} else if (!fn) {
+ 			memcpy(hw_path.eth_dest, eth_hdr(skb)->h_dest, ETH_ALEN);
+ 			memcpy(hw_path.eth_src, eth_hdr(skb)->h_source, ETH_ALEN);
+ 		} else {
