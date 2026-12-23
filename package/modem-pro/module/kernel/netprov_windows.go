@@ -15,6 +15,8 @@ import (
 // AutoWANEnabled Windows 恒为 false
 func AutoWANEnabled() bool { return false }
 
+func ModemProtoAvailable() bool { return false }
+
 // AutoWANLoop Windows 上空转（保留同名接口，main 里不用分平台写）
 func AutoWANLoop(mgr *ModemManager, every time.Duration) {}
 

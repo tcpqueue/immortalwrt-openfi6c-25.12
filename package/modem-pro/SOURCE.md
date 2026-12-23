@@ -15,7 +15,7 @@ and uses the fw4 WAN zone without legacy firewall.user DNS redirection.
 The separate TP-Link adb-enablemodem service is not required on this board.
 
 Shared fixes are also recorded in local tcpqueue/modem-pro commits
-3866b18 and 185ccd1c454ad237a61abb508367f71d39868b45 (standalone release 27).
+3866b18, 185ccd1 and 84b5dc5 (standalone release 27).
 This firmware keeps the separate OpenFi integration described above.
 
 For bundled QMI/MBIM sessions in auto mode, the new modemd protocol

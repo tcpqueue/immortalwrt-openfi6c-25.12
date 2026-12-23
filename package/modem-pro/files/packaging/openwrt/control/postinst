@@ -3,7 +3,7 @@
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
 chmod +x /usr/bin/modemd /etc/init.d/modemd 2>/dev/null
-# 四个厂商拨号器（本包自带的三份 + 用户可能自己放的 simcom-cm）都补一次 +x：
+# 四个厂商拨号器（均随包安装）都补一次 +x：
 # simcom-cm 是用户手工丢进 /usr/lib/modemd/ 的，没这一步就得自己 chmod（README 里写了，
 # 但顺手做掉更省事）。
 for d in quectel-CM fibocom-dial meig-cm simcom-cm; do
@@ -28,23 +28,15 @@ echo "  HTTPS：     在 /etc/modemd/config.toml 的 [server] 设置 tls_enabled
 echo "  看日志：    logread -e modemd   （或 /var/log/modemd.log）"
 echo "  串口权限：  需要能访问 /dev/ttyUSB* 或 /dev/ttyACM*（默认就是 root 运行）"
 echo ""
-echo "QMI 模组（USB 类型 0）：接口用 proto=dhcp（地址/路由/DNS 由 netifd 的 DHCP 取），"
-echo "数据呼叫（QMI 建 PDN → wwan0 起来）由 modemd 自己托管的主机侧拨号器做。**按厂商各一份，"
-echo "不能互相顶替**（QMI 初始化序列与私有服务各家不同）："
+echo "默认由 modemd 托管内置拨号器。QMI 按厂商选择，MBIM 使用 quectel-CM。"
+echo "modemd 协议将双栈地址、路由和 DNS 交给 netifd。USB 以太网默认使用 DHCP。"
 echo "  移远 Quectel（EC20/RM500 等）      → /usr/lib/modemd/quectel-CM   （自带源码）"
-echo "  广和通 Fibocom（FM150/FM350/FM650）→ /usr/lib/modemd/fibocom-dial （自带源码）"
+echo "  广和通 Fibocom（FM150/FM160/FM650）→ /usr/lib/modemd/fibocom-dial （自带源码）"
 echo "  美格 MeiG（SRM815/SLM750）         → /usr/lib/modemd/meig-cm      （自带源码）"
 echo "  芯讯通 SIMCom（SIM7600/SIM8200）   → /usr/lib/modemd/simcom-cm    （自带源码）"
-echo "  四份都随包安装。想换厂商给的更新版本：覆盖 /usr/lib/modemd/<名字> 或用"
-echo "  [net] host_dial_bin 指过去，不用重启（下一轮组网循环就会用新的）。"
-echo "  拿 quectel-CM 拨 SIMCom 会报 QMIType 11 has no clientID / QMUXError 0xe，拨不起来"
-echo "  注意：装在私有路径，不动固件自带的 quectel-CM-5G / /usr/bin/quectel-CM"
-echo "  旧版建过的 modem<N> 接口（proto=qmi / proto=quectel / 上一版的 none）会被自动改成"
-echo "  proto=dhcp 并改绑到网卡（wwan0），日志里能看到；不想用就把 [net] 的 host_dial 改成 false"
-echo "  /lib/netifd/proto/quectel.sh 仍随包装着（netifd 的 proto=quectel），留给手工配置；"
-echo "  手工用它的话要重启一次网络让 netifd 认识新协议：/etc/init.d/network restart"
+echo "  外部拨号器需要另行确认 netifd 支持。手工组网可在 [net] 中设置 auto_wan = false。"
 echo ""
-echo "用的是 LuCI 的话，再装同目录的 luci-app-modemd-pro_*.ipk，"
+echo "使用 LuCI 时请同时安装 luci-app-modemd-pro，"
 echo "菜单就会多出「5G终端」（设备中心 / 服务控制），里面能启停服务并内嵌这个页面。"
 
 # ---------------------------------------------------------------- 升级提示 ---

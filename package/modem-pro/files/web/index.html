@@ -748,6 +748,7 @@
   .push-r { margin-left: auto; }
   /* 「拨号上网」卡片右上角的接口模式下拉（[net] wan_mode，2026-10-13） */
   .dial-mode-wrap { display: inline-flex; align-items: center; gap: 6px; margin-right: 10px; font-size: 12px; }
+  .dial-mode-wrap[hidden] { display: none; }
   .dial-mode-wrap > span { opacity: .75; white-space: nowrap; }
   .dial-mode-wrap select { padding: 2px 6px; font-size: 12px; max-width: 220px; }
   /* 开关（飞行模式等）：原生 checkbox 太丑，用轨道 + 圆点自己画。
@@ -1290,32 +1291,21 @@
             <br>地址读不到不算失败：链路可能还在协商，过几秒点「刷新状态」即可（周期推送也会自动补上）。
             <br>⚠️ 实测部分固件（FM350-GL）<b>停用后会把这个 cid 从配置列表里抹掉</b>，所以
             「断开 → 拨号（APN 留空）」时后端会用<b>上次用过的 APN</b> 补写一次配置再激活（步骤里会写明补了什么）。
-            <br><b>路由器（OpenWrt）上还会自动组网</b>：模组一上线就自动拨号，再按这台模组的 <b>USB 类型</b>
-            建对应的 WAN 接口（模式 1/3 下 <b>qmi / ecm / ncm / rndis / mbim 都用 <code>modem_pro</code></b> ——
-            一张接口跑 v4+v6，「网络 → 接口」里看得到 IP；QMI / MBIM 的<b>数据呼叫</b>
-            还由 modemd 自己托管的拨号器拉起来，不是 uqmi 那套「QMI 蜂窝」）并加入防火墙，
-            插上就能上网；同名接口已存在则<b>保持不动</b>。
-            结果就在下面那行「自动组网（WAN 接口）」与「主机侧拨号器」里。
-            <br>模组的 PDP 是 <code>IPV4V6</code> / <code>IPV6</code>（或地址里有 IPv6）时，
-            <code>dhcp</code> 模式还会再建一张 <b>IPv6 兄弟接口</b>（<code>modem0_6</code>，<code>proto=dhcpv6</code>）并打开该网卡的
-            <code>accept_ra</code> —— 模组的 IPv6 多半是随 RA（SLAAC）下来的，不打开它就只有 link-local
-            （OpenWrt 默认 <code>accept_ra=0</code>，而路由器又在转发）；
-            <code>modem_pro</code> 模式下一张就够，不再建兄弟接口。
-            <br>★ 模组给的是「on-link 的 RA /64」而<b>不是前缀委派（PD）</b>，而这个 /64 又被原样交给了内网，
-            所以公网回包时上游要在模组链路上找内网设备 —— 那一环靠 modemd 自动配的
-            <code>route6 modemd_lan6route</code>（低 metric）与 odhcpd 的 <b>NDP relay</b>（<code>dhcp.lan.ndp=relay</code>），
-            ECM / NCM / RNDIS / MBIM 都要（QMI 不需要）。
-            
-            右上角那个「IPv6」开关（<code>[net] wan_ipv6</code>，默认开）可以整体关掉模组侧 IPv6。
+            <br><b>OpenWrt 自动组网</b>会根据模组的连接方式创建上行接口，并将它加入配置的防火墙区域。
+            打开「网络 → 接口」可以查看地址、默认路由和 DNS。
+            <br>默认使用内置拨号器时，QMI 和 MBIM 通过 <code>modemd</code> 协议把双栈地址交给 netifd，一张接口即可。
+            ECM、RNDIS 和 NCM 默认通过 DHCP 获取地址，启用 IPv6 后另建 DHCPv6 接口。
+            实际协议和网卡名见下方的「自动组网」。
+            <br>右上角的「IPv6」开关（<code>[net] wan_ipv6</code>，默认开）可以整体关掉模组侧 IPv6。
           </span>
         </span></h3>
         <span class="push-r">
-          <label class="dial-mode-wrap" title="接口模式（配置项 [net] wan_mode，2026-10-13 新增）。&#10;modem_pro —— 只用一张接口（proto=modem_pro），IPv4+IPv6 都在上面。默认。&#10;dhcp      —— 传统两张：modem&lt;id&gt;(dhcp) + modem&lt;id&gt;_6(dhcpv6)。&#10;both      —— 两种都要：modem&lt;id&gt;(modem_pro) + modem&lt;id&gt;_6(dhcpv6)。&#10;★ 模式 1/3 下 qmi / ecm / ncm / rndis / mbim 一律 modem_pro（MBIM 也不再例外：它的会话由 modemd 拉起的 quectel-CM 建）。&#10;切换后会就地改主接口 proto、按需补/删 v6 兄弟接口，/etc/firewall.user 里那段规则也跟着对账（不会留下上一个模式的残规则）。&#10;会写回配置文件，组网循环 ≤15 秒生效。">
-            <span>模式</span>
+          <label class="dial-mode-wrap" hidden title="配置 DHCP 上行接口。内置拨号器使用 modemd 协议时不受此选项影响。">
+            <span>DHCP 模式</span>
             <select id="dialMode">
-              <option value="modem_pro">Modem-Pro（单接口）</option>
-              <option value="dhcp">DHCP V4 和 V6（两张接口）</option>
-              <option value="both">Modem-Pro + DHCP V4/V6</option>
+              <option value="dhcp">DHCP + DHCPv6（分开）</option>
+              <option value="modem_pro">Modem-Pro（合并）</option>
+              <option value="both">Modem-Pro + DHCPv6</option>
             </select>
           </label>
           <label class="sw" id="dialIPv6Wrap" title="模组侧 IPv6（配置项 [net] wan_ipv6）：关掉就只走 IPv4 —— QMI / MBIM 不给拨号器加 -6；所有协议都不再建（并删掉已建过的）v6 兄弟接口 modem&lt;id&gt;_6。会写回配置文件，组网循环 ≤15 秒生效">
@@ -6495,21 +6485,18 @@ function renderPcieActions(u) {
     + '不断模组的电；成功后驱动会自动重新绑定，设备节点名可能变（程序会重新分组）';
 }
 
-/* 接口模式（「拨号上网」卡片右上角）：写回 [net] wan_mode（2026-10-13 用户要求）。
-   modem_pro —— 只用一张接口跑 v4+v6（默认）；dhcp —— 传统两张 modem<id> + modem<id>_6；
-   both —— 两种都要。
-   ★ 模式 1/3 下 **qmi / ecm / ncm / rndis / mbim 一律 modem_pro**
-   （旧代码只有一个 case "qmi"，所以其它类型会多出一张 modem<id>_6 ⇒ 用户看到"出现两个"）。
-   MBIM 也不再例外（2026-10-13）—— 它的会话建立改由 modemd 拉起的 quectel-CM 做
-   （只有它实现了 MBIM），所以跟其它类型一样是一张 modem<id>。
-   真正动手的是组网循环（每 15 秒一轮）：会就地改主接口 proto、按需补/删 modem<id>_6，
-   防火墙那段也跟着对账。所以提示写的是"≤15 秒生效"。 */
+// modem_pro is an optional DHCP plugin, independent of the modemd protocol.
 function renderDialMode(d) {
   const sel = $('#dialMode');
   if (!sel) return;
-  // 后端没给这个字段时按默认 modem_pro 显示，别因为字段缺失画错
-  const want = (d && d.wan_mode) || 'modem_pro';
-  if (sel.value !== want) sel.value = want;
+  const mode = d?.wan_mode || 'dhcp';
+  const available = !!d?.has_modem_pro;
+  // Allow an old setting to be switched back to DHCP after plugin removal.
+  sel.parentElement.hidden = !d || (!available && mode === 'dhcp');
+  for (const opt of sel.options) {
+    opt.disabled = opt.value !== 'dhcp' && !available;
+  }
+  if (sel.value !== mode) sel.value = mode;
 }
 
 $('#dialMode') && ($('#dialMode').onchange = async e => {

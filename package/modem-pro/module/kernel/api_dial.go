@@ -51,8 +51,8 @@ func apiDial(mgr *ModemManager) http.HandlerFunc {
 			"wan_ipv6": WANIPv6Enabled(),
 			// 页面上那个**拨号总开关**（[net] dial_enabled，默认开）：关掉后四种方式都不拨
 			"dial_enabled": config.DialEnabled(),
-			// 「接口模式」（[net] wan_mode，2026-10-13 新增）：modem_pro / dhcp / both。
-			// 见 netprov_mode.go —— 决定主接口用哪个 proto、要不要另建 modem<id>_6。
+			// The optional combined DHCP protocol is separate from modemd.
+			"has_modem_pro":  ModemProtoAvailable(),
 			"wan_mode":       config.WANModeNow().String(),
 			"wan_mode_label": config.WANModeNow().Label(),
 			"wan_modes":      config.WANModeListPayload(),
@@ -170,20 +170,8 @@ func apiDialIPv6(mgr *ModemManager) http.HandlerFunc {
 	}
 }
 
-// apiDialMode POST /api/dial/mode  {"mode":"modem_pro"}
-//
-// 「拨号上网」页面上的**接口模式**下拉（[net] wan_mode，2026-10-13 用户要求）：
-//
-//	modem_pro —— 只用一张接口（proto=modem_pro），IPv4+IPv6 都在上面。**默认**
-//	dhcp      —— 传统两张：modem<id>(dhcp) + modem<id>_6(dhcpv6)
-//	both      —— 两种都要：modem<id>(modem_pro) + modem<id>_6(dhcpv6)
-//
-// ★ 模式 1/3 下**不再只认 QMI**：qmi / ecm / ncm / rndis 一律 modem_pro
-// （见 netprov_proto.go 的 wanProtoForKindMode）。MBIM 是唯一例外（拨号在 netifd 侧）。
-//
-// 写回配置后由组网循环（≤15 秒一轮）接手：会就地改主接口 proto、按需补/删
-// modem<id>_6，防火墙那段（/etc/firewall.user 里的标记块）也跟着对账 ——
-// 切模式不会留下上一个模式的残规则。
+// apiDialMode changes the DHCP interface layout. Bundled host dialers
+// in auto mode use the modemd protocol independently of this setting.
 func apiDialMode(mgr *ModemManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
