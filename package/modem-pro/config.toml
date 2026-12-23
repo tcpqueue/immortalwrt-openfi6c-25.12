@@ -81,7 +81,7 @@ auto_dial = true
 # 主机侧拨号器由 modemd 托管。关闭后 MBIM 回退到系统的 umbim。
 host_dial = true
 # 拨号器可执行文件。留空 = 按模组厂商自动找（**四家各一份，不能互相顶替**）：
-#   移远 Quectel（EC20/RM500 等）      → quectel-CM   （源码 files/third_party/quectel-cm）
+#   移远 Quectel（EC20/RM500 等）      → quectel-CM   （QConnectManager 1.6.8）
 #   广和通 Fibocom（FM150/FM160/FM650）→ fibocom-dial （源码 files/third_party/fibocom-dial）
 #   美格 MeiG（SRM815/SLM750）         → meig-cm      （源码 files/third_party/meig-cm）
 #   芯讯通 SIMCom（SIM7600/SIM8200）   → simcom-cm    （源码 files/third_party/simcom-cm/src）

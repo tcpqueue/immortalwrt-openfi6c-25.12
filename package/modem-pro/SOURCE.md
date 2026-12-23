@@ -23,3 +23,17 @@ reports both address families through netifd. The event handoff takes
 inspiration from FUjr/QModem at cf4185da37e4b4c55d91508b359baaccb0ed8a86.
 It has no dependency on QModem. Existing netifd route and DNS settings are
 preserved. DHCP Ethernet and FM350 static configuration stay separate.
+
+Revision 31 follows the mainline USB qmi_wwan link mode when encoding
+the WDA Set Data Format request. Quectel and Fibocom request Raw IP
+without aggregation on a plain raw_ip=Y device. An existing QMAP mux
+continues to use the vendor encoder. See files/third_party/modemd-wda.h
+and tests/qmi-format.sh for the request and wire-format checks.
+
+The Quectel build uses the same archive and hash as the ImmortalWrt feed.
+The package downloads the original archive and applies quectel-patches/
+during preparation. Consult the archive's NOTICE and individual source
+headers for the vendor's terms.
+
+- https://sources.immortalwrt.org/quectel-cm-1.6.8.tar.gz
+- SHA-256 30de214fe17c7930774dbb48113a26ffa3a68fd2918badc69b71e12dbd729032

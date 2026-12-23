@@ -10,6 +10,19 @@
 
 拨号器上报地址、网关、前缀和 DNS。netifd 统一处理 IPv4、IPv6 和默认路由。新接口的 metric 默认为 20。LuCI 可调整 metric、默认路由和对端 DNS。拨号器退出时撤销该接口的租约，网络重载时会重放当前租约。显式配置 `qmi_proto = "none"` 会恢复由拨号器自行设置地址与路由的方式。
 
+### USB QMI 数据格式
+
+默认配置下，modem-pro 在拨号前将主线 `qmi_wwan` 父接口设为 Raw-IP。移远和广和通拨号器读取网卡的 `qmi/raw_ip`。若值为 `Y` 且未检测到 QMAP，WDA 请求选择 Raw-IP 并关闭上下行聚合。已存在的 QMAP 会话沿用厂商逻辑。检查时同时查看 `modem0` 的 `l3_device` 和父接口的 `qmi/add_mux`。单看 `raw_ip=Y` 无法判断数据是否经过复用接口。
+
+移远拨号器使用 ImmortalWrt 的 1.6.8 源码包和固定校验值，补丁见 [quectel-patches](quectel-patches/)。在固件仓库根目录运行以下命令可验证两套拨号器发出的 WDA 请求以及 netifd 事件。
+
+```sh
+make package/modem-pro/prepare
+bash package/modem-pro/tests/qmi-format.sh
+bash package/modem-pro/tests/netifd-vendor.sh
+bash package/modem-pro/tests/netifd.sh
+```
+
 ECM、RNDIS 和 NCM 等通常使用 DHCP 和 DHCPv6。请为自动组网保留 `modemN` 和 `modemN_6` 这两种接口名。关闭自动组网时请同步检查已有的 UCI 配置。
 
 在 Linux 上可从包目录执行 `go test -race ./...`、`sh tests/netifd.sh` 和 `bash tests/netifd-vendor.sh`。后两项分别模拟 netifd 事件处理和厂商数据连接状态变化。
@@ -34,7 +47,7 @@ ECM、RNDIS 和 NCM 等通常使用 DHCP 和 DHCPv6。请为自动组网保留 `
 
 ```
 /usr/bin/modemd                                  Go 主程序
-/usr/lib/modemd/quectel-CM                       移远（files/third_party/quectel-cm）
+/usr/lib/modemd/quectel-CM                       移远（编译时下载 QConnectManager 1.6.8）
 /usr/lib/modemd/simcom-cm                        芯讯通（files/third_party/simcom-cm/src）
 /usr/lib/modemd/fibocom-dial                     广和通（files/third_party/fibocom-dial/src）
 /usr/lib/modemd/meig-cm                          美格（files/third_party/meig-cm/src）
@@ -77,7 +90,7 @@ make menuconfig
 make package/lang/golang/golang/host/compile V=s -j$(nproc)
 
 # 编本包
-make package/daocaoren/modem-pro/compile V=s -j$(nproc)
+make package/modem-pro/compile V=s -j$(nproc)
 ```
 
 产物：`bin/packages/<arch>/daocaoren/modem-pro_<版本>_<arch>.ipk` 与 `luci-app-modemd_...ipk`。
@@ -87,7 +100,7 @@ make package/daocaoren/modem-pro/compile V=s -j$(nproc)
 - **版本号**只在 `files/packaging/openwrt/VERSION`（形如 `0.2.300-1`）里写一次，
   Makefile 读它生成 `PKG_VERSION` / `PKG_RELEASE`；改版本别改 Makefile。
 - **Go 依赖拉取**走 `GOPROXY=https://goproxy.cn,direct`（`proxy.golang.org` 在国内不通）。
-  想换：`make package/daocaoren/modem-pro/compile GOPROXY=https://你的代理,direct`。
+  想换：`make package/modem-pro/compile GOPROXY=https://你的代理,direct`。
 - **postinst / prerm / postrm** 直接引用 `files/packaging/openwrt/control/` 和
   `files/packaging/openwrt/luci/control/` 里那几份脚本（与原 Windows 侧脚本用的是同一份（脚本已删），
   不会两处漂移）。这要求 GNU Make ≥ 4.2（Ubuntu 20.04 / Debian 11 起都满足）。
@@ -138,7 +151,6 @@ files/third_party/fibocom-dial/Makefile  ->  Makefile.vendor
 | 文件 | 层级（相对 `package/`） | 会被扫到吗 |
 | --- | --- | --- |
 | `modem-pro/Makefile` | 2 | ✅ 本该如此 |
-| `files/third_party/quectel-cm/Makefile` | 5 | ⚠️ 在窗口内，但内容是普通 Makefile，不命中 grep ⇒ 安全 |
 | `files/third_party/{meig-cm,fibocom-dial}/Makefile` | 5 | ❌ 会命中 ⇒ **已改名** |
 | `files/third_party/kmods/*/Makefile` | 6 | ✅ 超出 `maxdepth 5` ⇒ 扫不到 |
 | `files/tools/script/Makefile` | 4 | ⚠️ 在窗口内，但不命中 grep ⇒ 安全 |
