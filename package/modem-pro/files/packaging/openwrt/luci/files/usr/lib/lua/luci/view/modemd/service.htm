@@ -1,0 +1,46 @@
+<%+header%>
+<%
+	local T = require("luci.modemd_i18n").t
+	local values = require("luci.controller.modemd").modemdIntervals()
+	local actions = {
+		{ "start", "Start" }, { "stop", "Stop" }, { "restart", "Restart" },
+		{ "enable", "Enable at boot" }, { "disable", "Disable at boot" }
+	}
+	local fields = {
+		{ "push_interval", 0, 60, "Signal push interval (seconds)" },
+		{ "network_interval", 1, 3600, "Network/operator interval (seconds)" },
+		{ "traffic_interval", 1, 60, "Upload/download speed interval (seconds)" }
+	}
+%>
+<h2><%=T("Service Control")%></h2>
+<form method="post" class="cbi-section" action="<%=url('admin','modemd','ctrl')%>">
+	<input type="hidden" name="token" value="<%=token%>" />
+	<p id="modemd-state"><%=T("Reading…")%></p>
+	<% for _, item in ipairs(actions) do %>
+		<button type="submit" name="action" value="<%=item[1]%>" class="btn cbi-button"><%=T(item[2])%></button>
+	<% end %>
+</form>
+<form method="post" class="cbi-section" action="<%=url('admin','modemd','intervals_save')%>">
+	<input type="hidden" name="token" value="<%=token%>" />
+	<h3><%=T("Refresh intervals")%></h3>
+	<p><%=T("Push interval 0 disables periodic signal and network updates. Network interval applies while periodic updates are enabled.")%></p>
+	<% for _, item in ipairs(fields) do %>
+	<div class="cbi-value">
+		<label class="cbi-value-title" for="<%=item[1]%>"><%=T(item[4])%></label>
+		<div class="cbi-value-field">
+			<input type="number" required="required" id="<%=item[1]%>" name="<%=item[1]%>"
+				min="<%=item[2]%>" max="<%=item[3]%>" value="<%=values[item[1]]%>" />
+		</div>
+	</div>
+	<% end %>
+	<button type="submit" class="btn cbi-button"><%=T("Save intervals and restart")%></button>
+</form>
+<script type="text/javascript">
+XHR.poll(3, '<%=url("admin","modemd","status")%>', null, function(xhr, data) {
+	if (!data) return;
+	document.getElementById('modemd-state').textContent =
+		(data.running ? '<%=T("Running")%>' : '<%=T("Stopped")%>') + ' · ' +
+		(data.enabled ? '<%=T("Enabled at boot")%>' : '<%=T("Not enabled at boot")%>');
+});
+</script>
+<%+footer%>

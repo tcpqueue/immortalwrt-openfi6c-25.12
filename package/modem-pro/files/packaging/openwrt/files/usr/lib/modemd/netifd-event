@@ -1,0 +1,127 @@
+#!/bin/sh
+# up modemN device ip4 len4 gw4 dns4 dns4 ip6 len6 gw6 dns6 dns6
+# down modemN device
+# Each up replaces the entire lease, including any family that disappeared.
+action=$1
+iface=$2
+dev=$3
+case "$iface" in
+	modem[0-9]*) case "${iface#modem}" in *[!0-9]*) exit 2;; esac ;;
+	*) exit 2 ;;
+esac
+
+run=/var/run/modemd-netifd
+enabled="$run/$iface.enabled"
+lease="$run/$iface.lease"
+if [ "$action" = teardown ]; then
+	# An old teardown may run after UCI has already been rebound.
+	[ -n "$dev" ] && [ "$(cat "$enabled" 2>/dev/null)" != "$dev" ] && exit 0
+	rm -f "$enabled"
+	exit $?
+fi
+
+net_option() { uci -q get "network.$iface.$1"; }
+option_enabled() {
+	case "$(net_option "$1")" in 0|off|false|no) return 1;; esac
+	return 0
+}
+case "$dev" in ''|*[!a-zA-Z0-9_.-]*) exit 2;; esac
+[ "$(net_option proto)" = modemd ] && [ "$(net_option device)" = "$dev" ] || exit 2
+
+umask 077
+mkdir -p "$run" || exit 1
+case "$action" in
+	setup)
+		printf '%s\n' "$dev" > "$enabled.$$" && mv "$enabled.$$" "$enabled" || exit 1
+		;;
+	up)
+		[ "$#" -eq 13 ] || exit 2
+		case "$5" in ""|*[!0-9]*) exit 2;; esac
+		case "${10}" in ""|*[!0-9]*) exit 2;; esac
+		[ "$5" -le 32 ] && [ "${10}" -le 128 ] || exit 2
+		for addr in "$4" "$6" "$7" "$8"; do
+			case "$addr" in ''|*[!0-9.]*) exit 2;; esac
+		done
+		for addr in "$9" "${11}" "${12}" "${13}"; do
+			case "$addr" in *[!0-9a-fA-F:]*|'') exit 2;; *:*) ;; *) exit 2;; esac
+		done
+		[ "$4" != 0.0.0.0 ] || [ "$9" != :: ] || exit 2
+		shift 2
+		# Atomic publication allows an early dialer event to be replayed at setup.
+		printf '%s\n' "$*" > "$lease.$$" && mv "$lease.$$" "$lease" || exit 1
+		;;
+	down)
+		[ "$#" -eq 3 ] || exit 2
+		[ -f "$lease" ] || exit 0
+		rm -f "$lease" || exit 1
+		;;
+	*) exit 2 ;;
+esac
+
+[ "$(cat "$enabled" 2>/dev/null)" = "$dev" ] || exit 0
+. /lib/functions.sh
+. /lib/netifd/netifd-proto.sh
+
+if [ "$action" = down ]; then
+	ip4=0.0.0.0
+	ip6=::
+else
+	[ -r "$lease" ] || exit 0
+	read -r cached ip4 len4 gw4 dns41 dns42 ip6 len6 gw6 dns61 dns62 < "$lease" || exit 0
+	[ "$cached" = "$dev" ] || exit 0
+	option_enabled ipv6 || ip6=::
+fi
+if [ "$ip4" = 0.0.0.0 ] && [ "$ip6" = :: ]; then
+	proto_init_update "$dev" 0
+	proto_send_update "$iface"
+	exit $?
+fi
+metric=$(net_option metric)
+default_route=0
+option_enabled defaultroute && default_route=1
+peer_dns=0
+option_enabled peerdns && peer_dns=1
+
+proto_init_update "$dev" 1
+if [ "$ip4" != 0.0.0.0 ]; then
+	[ "$len4" -gt 0 ] || len4=32
+	proto_add_ipv4_address "$ip4" "$len4"
+	if [ "$default_route" = 1 ]; then
+		# A cellular gateway can be outside the assigned subnet, even with /32.
+		case "$gw4" in
+			0.0.0.0|"$ip4") gw4= ;;
+			*) proto_add_ipv4_route "$gw4" 32 ;;
+		esac
+		proto_add_ipv4_route 0.0.0.0 0 "$gw4" "" "$metric"
+	fi
+	if [ "$peer_dns" = 1 ]; then
+		[ "$dns41" = 0.0.0.0 ] || proto_add_dns_server "$dns41"
+		[ "$dns42" = 0.0.0.0 ] || proto_add_dns_server "$dns42"
+	fi
+fi
+
+if [ "$ip6" != :: ]; then
+	# Keep the WAN address /128. netifd masks the prefix for LAN assignment.
+	proto_add_ipv6_address "$ip6" 128
+	source6=
+	if [ "$len6" -gt 0 ] && [ "$len6" -le 64 ] && option_enabled delegate; then
+		case "$ip6" in
+			[23]???:*|[fF][cCdD]??:*)
+				source6="$ip6/$len6"
+				proto_add_ipv6_prefix "$source6"
+				;;
+		esac
+	fi
+	if [ "$default_route" = 1 ]; then
+		case "$gw6" in
+			::|"$ip6") gw6= ;;
+			*) proto_add_ipv6_route "$gw6" 128 ;;
+		esac
+		proto_add_ipv6_route :: 0 "$gw6" "$metric" "" "$source6"
+	fi
+	if [ "$peer_dns" = 1 ]; then
+		[ "$dns61" = :: ] || proto_add_dns_server "$dns61"
+		[ "$dns62" = :: ] || proto_add_dns_server "$dns62"
+	fi
+fi
+proto_send_update "$iface"

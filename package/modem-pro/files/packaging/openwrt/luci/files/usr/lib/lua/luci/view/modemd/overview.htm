@@ -1,0 +1,33 @@
+<%+header%>
+<% local T = require("luci.modemd_i18n").t %>
+<h2><%=T("Overview")%></h2>
+<p>
+	<strong id="modemd-status"><%=T("Reading…")%></strong> ·
+	<a href="<%=url('admin','modemd','service')%>"><%=T("Service Control")%></a> ·
+	<a id="modemd-open" target="_blank" rel="noopener noreferrer"><%=T("Open in a new window")%></a>
+</p>
+<div id="modemd-panel"></div>
+<script type="text/javascript">
+(function() {
+	var previous, panel = document.getElementById('modemd-panel');
+	XHR.poll(3, '<%=url("admin","modemd","status")%>', null, function(xhr, data) {
+		if (!data) return;
+		var target = data.scheme + '://' + location.hostname + ':' + data.port + '/';
+		document.getElementById('modemd-open').href = target;
+		document.getElementById('modemd-status').textContent = data.running ? '<%=T("Running")%>' : '<%=T("Stopped")%>';
+		var src = data.running && (location.protocol === 'http:' || data.scheme === 'https') ? target : '';
+		if (previous === src) return;
+		previous = src;
+		panel.textContent = '';
+		if (src) {
+			var frame = document.createElement('iframe');
+			frame.src = src;
+			frame.title = '<%=T("Overview")%>';
+			frame.referrerPolicy = 'no-referrer';
+			frame.style.cssText = 'display:block;width:100%;height:calc(100vh - 12rem);min-height:420px;border:0';
+			panel.appendChild(frame);
+		}
+	});
+})();
+</script>
+<%+footer%>

@@ -1,0 +1,39 @@
+--- a/QMIThread.c
++++ b/QMIThread.c
+@@ -771,4 +771,6 @@
+ #endif
+ 
++#include "../modemd-wda.h"
++
+ static int requestSetEthMode(PROFILE_T *profile) {
+     PQCQMIMSG pRequest;
+@@ -836,5 +838,5 @@
+     }
+ 
+-    pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS_ADMIN, QMIWDS_ADMIN_SET_DATA_FORMAT_REQ, WdaSetDataFormat, (void *)&qmap_settings);
++    pRequest = ComposeQMUXMsg(QMUX_TYPE_WDS_ADMIN, QMIWDS_ADMIN_SET_DATA_FORMAT_REQ, modemd_wda_format(profile), (void *)&qmap_settings);
+     err = QmiThreadSendQMI(pRequest, &pResponse);
+     qmi_rsp_check_and_return();
+--- a/udhcpc.c
++++ b/udhcpc.c
+@@ -21,4 +21,5 @@
+ #include "util.h"
+ #include "QMIThread.h"
++#include "../modemd-netifd.h"
+ extern int ql_get_netcard_carrier_state(const char *devname);
+ 
+@@ -493,4 +494,6 @@
+ 
+     ifc_set_state(ifname, 1);
++    if (modemd_event(ifname, profile))
++        return;
+     if (profile->ipv4.Address) {
+         if (profile->PCSCFIpv4Addr1)
+@@ -715,4 +718,7 @@
+     }
+ 
++    if (modemd_event(ifname, NULL))
++        return;
++
+ #ifdef USE_DHCLIENT
+     if (dhclient_alive) {
