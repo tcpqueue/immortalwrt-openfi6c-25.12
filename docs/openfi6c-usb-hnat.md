@@ -55,3 +55,7 @@ tests/openfi6c/hnat_rx.py 从实际已应用补丁的内核源码提取 RX 分�
 同期上游与 HNAT 相关的修正：NETSYS V2 读取 mcast_table 调试文件导致的空指针崩溃已修复；NETSYS V2 流表维持 16K，避免 14 位 RX 索引无法定位 32K 表上半部分的条目；EQoS 改为保留 HNAT 例外标记第 7 位。
 
 2026-10-13 完整 make -j16 返回 0，内核 6.12.112 及 kmod-mediatek_hnat 由已应用新 5119 的源码重新编译；scripts/check-openfi6c.sh 全部通过。sysupgrade SHA-256 为 41a7e3ad09ae7e5813e27e4bba6ad2f8c6ae934691c584d5576c7dcbcd893f16，尚待实机复核 USB 流的 BIND 状态，未发布 Release。
+
+## 2026-12-23 上游同步
+
+6b6cb497（Linux 6.12.118）引入了收包局部变量 cdrt，且 WDMA 分支的缩进有变化。按新上下文刷新 5119 补丁，保留在选择物理 MAC 之前处理回送的逻辑。用相同测试框架检查补丁前后的 mtk_eth_soc.c，原版 160 组中 63 组失败，应用补丁后 160 组通过。没有实测这版固件的 PPE 绑定和吞吐量。

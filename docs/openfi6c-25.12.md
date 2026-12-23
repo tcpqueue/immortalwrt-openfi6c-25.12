@@ -2,7 +2,7 @@
 
 硬件依据为 OpenWrt01/immortalwrt-mt798x-24.10 的 openwrt-24.10-6.6 分支，提交 e31e61fc2d6396f290e18cc8fef6f90d29bace61；采用第二版 defconfig/mt7981-ax3000-openfi6c.config。一、二版的关键引脚、分区一致，第二版增加 GPIO11 的 modem LED。
 
-目标为 chasey-dev/immortalwrt-mt798x-rebase 的 25.12 分支，初始迁移基线为提交 dea037c4c6bb81acbf2d6e637c4e1f1abd4e9414（Linux 6.12.103）；2026-10-13 已同步至 468e251661cb46face4ca0c961238282a6eaaa0a，Linux 6.12.112。迁移配置保留官方 MT7981 硬件选项，驱动采用目标仓库 MT WiFi 7.6.7.3 和 mt7981-fw-20260601 固件。
+目标为 chasey-dev/immortalwrt-mt798x-rebase 的 25.12 分支，初始迁移基线为提交 dea037c4c6bb81acbf2d6e637c4e1f1abd4e9414（Linux 6.12.103）；2026-12-23 已同步至 6b6cb49719cc3ec228ee373fe767ddf48c525a70，Linux 6.12.118。迁移配置保留官方 MT7981 硬件选项，驱动采用目标仓库 MT WiFi 7.6.7.3 和 mt7981-fw-20260601 固件。
 
 ## 硬件迁移
 
@@ -20,13 +20,12 @@
 
 本分支只注册实体网口对应的 GMAC1，Linux 将它编号为 eth0。旧固件同时注册 GMAC0/1，实体口编号为 eth1；因此不能直接沿用旧名称。
 
-- LAN：实体 eth0，默认 br-lan。
-- WAN：RNDIS/ECM 以太网模式 5G 模块，DHCP。
-- WAN6：@wan，DHCPv6。
+实体 eth0 只用于 br-lan。原 OpenFi 自动 WAN 服务与热插拔脚本已移除。modemd 在启动和轮询时发现模组，通过总线拓扑匹配串口、控制口和数据网卡。
 
-Linux 6.12 usbnet 会根据驱动标记和 MAC 地址命名：RNDIS/ECM 使用局部 MAC 时通常为 usbX，其他情况可能为 ethX，带 FLAG_WWAN 的设备为 wwanX。脚本按 sysfs USB 路径及驱动名识别，而非仅凭接口名称。默认先占位 usb0，启动前扫描及 USB 热插拔时自动绑定实际接口；多个符合条件的设备存在时，优先保留当前设备，否则选择扫描到的第一个。适用于单个 USB 上网模块。
-
-仅接受 rndis_host、cdc_ether、cdc_ncm、huawei_cdc_ncm，排除实体 eth0 和需要独立拨号控制的 qmi_wwan、cdc_mbim。模块需预先处于可通过 DHCP 上网的 USB 模式；此预设不会切换模块工作模式。手动更换 WAN 的协议或设备后，自动绑定不覆盖新设置。可用 uci set network.wan.openfi_usb_auto=0 并提交 network 关闭自动选择。
+- ECM、RNDIS 和 NCM 通常由 netifd 在 modem0、modem0_6 上运行 DHCP 和 DHCPv6。没有 AT 口时，只有一张符合条件的 USB 以太网卡才会启用 DHCP。排除 eth0、QMI、MBIM 和已有其他上行配置的网卡。
+- 默认主机拨号模式下，移远 QMI 用 quectel-CM，广和通 QMI 用 fibocom-dial，MBIM 用 quectel-CM。厂商程序建立数据连接，modemd 协议把地址、网关和 DNS 交给 netifd。FM350 的静态地址特例保留。可在 LuCI 的网络接口中查看实际协议。
+- 默认加入 fw4 的 wan 区，新建蜂窝接口的 metric 为 20。保留 modemN、modemN_6 名称给自动组网。手工接口请使用其它名称。完全手工管理时，在 /etc/modemd/config.toml 的 [net] 段设置 auto_wan = false 并重启服务，检查已有接口。
+- 升级只停用带 openfi_usb_auto 标记且协议与设备仍匹配旧记录的自动 WAN 及其配套 WAN6。已经手工改变协议或设备的上行保留。
 
 新仓库 hnat-detect 在接口上线后识别外部 WAN，选择实体 GMAC 作为 PPD，并建立 rxppd 加入 LAN 桥用于回送；不需要复制旧设备树中的空 GMAC0。已选择 kmod-mediatek_hnat、kmod-warp、hnat-detect 和 kmod-dummy。USB 收发及协议解封装仍由 CPU/驱动处理，符合条件的转发/NAT 才进入 PPE。接口注册或加入桥不等于已实测硬件流表绑定。
 
@@ -50,26 +49,27 @@ make -j16
 
 ## 软件组合
 
-新增第三方源码直接保存在 package/passwall、package/passwall2、package/passwall-packages、package/qfirehose、package/tailscale-community、package/openlist、package/luci-theme-aurora 和 package/user-apps。没有添加第三方 feed；标准 feeds 继续提供公共库及构建工具。`./scripts/feeds install -a` 会保留 package 中已有的源码；不要添加 `-f` 强制覆盖。
+新增第三方源码直接保存在 package/modem-pro、package/passwall2、package/passwall-packages、package/qfirehose、package/tailscale-community、package/openlist、package/luci-theme-aurora 和 package/user-apps。没有添加第三方 feed；标准 feeds 继续提供公共库及构建工具。`./scripts/feeds install -a` 会保留 package 中已有的源码；不要添加 `-f` 强制覆盖。
 
-- PassWall 26.10.16-r2 与 PassWall2 26.10.1-r2（上游 e378885），Xray 26.10.17，HAProxy 3.2.21（SSL/Lua）。两者都只选择 Xray 代理核心，不选择独立 V2Ray、Shadowsocks、Sing-box 核心。v2ray-geoip/geosite 为规则数据，保留作为 PassWall2 依赖。ImmortalWrt luci 源自带旧版 luci-app-passwall；package/passwall 已提供同名包，feeds install 会跳过源中的旧版。此前已从 luci 源安装过它的构建环境，需要删除 package/feeds/luci/luci-app-passwall 链接。
+- 仅选 PassWall2 26.12.1-r1、Xray 26.12.22 和 HAProxy 3.2.28，保留规则数据与所需依赖。标准 LuCI feed 中仍可选装 PassWall 一代，板级配置及固件不包含它。
+- modem-pro 0.2.300-30 和 LuCI 设备中心。仅保留 ADB 客户端，不启用 TP-Link 的 adb-enablemodem 服务或独立 quectel-cm。
 - 模组工具：adb 5.0.2、qfirehose 1.4.21（来自 QModem）、minicom 2.9。
-- 社区版 Tailscale LuCI，核心 1.98.3；OpenList LuCI 4.2.4，核心及前端 4.2.6。
+- 社区版 Tailscale LuCI，核心 1.106.4，OpenList LuCI 4.2.4，核心及前端 4.2.10。
 - DiskMan 0.2.13、SMART/分区工具；Samba4 4.22.7；TimeWOL 和 etherwake。
 - MTK EQoS、TurboACC、HNAT、WED 相关模块；网页终端、uHTTPd 设置、HTTPS LuCI、nftables UPnP。
 - LuCI Statistics 和 collectd：CPU、内存、负载、接口、无线、Ping、温度、运行时间及 RRD。接口采集排除 lo，其余接口自动覆盖；Ping 默认沿用上游 localhost，可在页面中改为需要监测的目标。RRD 默认写入 /tmp。
-- 防火墙、APK 软件包管理、IPv6、PPPoE；Aurora 1.4.0、Bootstrap 和上述插件中文包。全新配置默认使用 Aurora。从使用 Orchard 的 2026-10-14 固件保留配置升级时，Aurora 重新注册为默认主题，残留的 Orchard 主题项被删除；所选主题已不存在时回到 Aurora（target/linux/mediatek/filogic/base-files/etc/uci-defaults/97-openfi-theme）。
+- 防火墙、APK 软件包管理、IPv6、PPPoE；Aurora 1.4.4、Bootstrap 和上述插件中文包。全新配置默认使用 Aurora。从使用 Orchard 的 2026-10-14 固件保留配置升级时，Aurora 重新注册为默认主题，残留的 Orchard 主题项被删除；所选主题已不存在时回到 Aurora（target/linux/mediatek/filogic/base-files/etc/uci-defaults/97-openfi-theme）。
 - htop、nano、curl、tcpdump、tcping、ethtool、lscpu、lsof、lm-sensors、CoreMark、SFTP 服务。
 
-源码提交和路径见 [软件来源记录](openfi6c-app-sources.txt)，各插件源码已直接包含在本仓库中。未复制官方仓库的旧软件源。当前支持及维护范围为 ECM / RNDIS 模块模式。
+源码提交和路径见 [软件来源记录](openfi6c-app-sources.txt)，各插件源码已直接包含在本仓库中。未复制官方仓库的旧软件源。当前源码的模组兼容性尚待实机验证。
 
 直接复制的 LuCI 软件包及翻译使用显式版本号；没有上游发行版本号的插件采用源码提交日期和提交号，避免脱离原 Git 目录后自动版本变成 0。完整记录见 docs/openfi6c-app-sources.txt。
 
-Xray 26.10.10 的 go.mod 要求 Go 1.27。package/build-tools/golang 提供适配本分支多版本构建系统的 Go 1.27.2，源码散列取自 go.dev 发布清单；Xray 和 OpenList 显式依赖该版本。标准 feeds 的 Go 1.26 保留供其他软件使用。OpenList 的版本信息读取实际选用的 Go 编译器。
+Xray、OpenList 和 Tailscale 使用 package/build-tools/golang 提供的 Go 1.27.5。标准 feeds 的 Go 1.26 保留供其他软件使用。
 
 ## 验证状态
 
-已应用目标仓库全部内核准备补丁，并将新设备树编译为 DTB。检查覆盖闭源 WiFi 绑定、分区地址、GPIO/LED、PWM 所有权、双频 MAC 生成和保留手动值、RNDIS/ECM 名称变化、自动 WAN 选择、排除 QMI/MBIM、风扇控制及目标 25.12 CBI 解析器。
+已应用目标仓库全部内核准备补丁，并将新设备树编译为 DTB。检查覆盖闭源 WiFi 绑定、分区地址、GPIO/LED、PWM 所有权、双频 MAC 生成和保留手动值、旧版 WAN 迁移、手工上行保留、风扇控制及目标 25.12 CBI 解析器。
 
 复查命令：先准备项目 .venv（uv venv --python 3.12.14 .venv），执行 make target/linux/prepare，再运行 bash scripts/check-openfi6c.sh。
 
@@ -92,3 +92,11 @@ Xray 26.10.10 的 go.mod 要求 Go 1.27。package/build-tools/golang 提供适�
 2026-10-18-r2 新增 adb、qfirehose、minicom 和 PassWall 26.10.16-r2（仅 Xray、nftables、HAProxy、Geoview，引入 dns2socks、microsocks、ipt2socks），PassWall2 同步至 e378885，openwrt-passwall-packages 同步至 3ab1385（Xray 26.10.17，仍用 golang1.27/host）。make download -j16 和 make -j16 返回 0，check-openfi6c.sh 与软件包选择检查通过；解包核对 adb、qfirehose、minicom、xray（go1.27.2）及两个 PassWall 的界面与中文包。升级包约 89.86 MiB，SHA-256 为 8cfde1440a6e6f373d09d6f3b7978bc7a36744f6f312ca6fb0dc5176e6ac1800，尚未实机刷写。
 
 从此前 24.10 固件升级时，先备份配置，建议不保留旧配置。新版实体接口从旧 eth1 变为 eth0，并使用新的无线配置后端，直接保留旧 network/wireless 可能使网络预设无法生效。
+
+## 2026-12-23 本地源码同步
+
+- 基于本仓库默认分支的 efe82d21，将 chasey-dev/immortalwrt-mt798x-rebase 的 25.12 从 468e251661cb46face4ca0c961238282a6eaaa0a 同步至 6b6cb49719cc3ec228ee373fe767ddf48c525a70。内核 6.12.118，保留 OpenFi 的设备树、风扇和无线适配，按新版驱动上下文刷新 5119 补丁。
+- 单独回移 [OpenWrt 87215b42](https://github.com/openwrt/openwrt/commit/87215b42ce7cfd2f43a9423788184a74e09917f0)，解决多提供者依赖在 Kconfig 中产生的递归。当前 feeds 提交见 feeds.conf.default。
+- 移除自带 PassWall 一代及其翻译，仅保留 PassWall2，依赖清单见 openfi6c-app-sources.txt。
+- 从本仓库 4bf1202d 提取 modem-pro、MT5700M-CN 适配、仅 LAN 的板级初始化及旧 WAN 迁移。固件版增量见 package/modem-pro/SOURCE.md。原 openfi-usb-wan 服务、热插拔脚本和初始化脚本均已移除。保留原有有线 LAN 与风扇、供电控制。
+- 主机测试需进入 package/modem-pro，运行 go test -race ./... 和 go vet ./...。仅模拟 UCI、sysfs 和服务控制，未覆盖真实网络、运营商、硬件加速及刷写。
