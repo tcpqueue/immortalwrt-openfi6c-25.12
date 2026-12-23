@@ -1,5 +1,47 @@
 # OpenFi 6C USB HNAT 核对与修正
 
+## 2026-12-23 · QMI Raw-IP 与状态页
+
+适用源码为 `chasey-dev/immortalwrt-mt798x-rebase` 的 `25.12` 分支 `6b6cb497`，内核 6.12.118。下文的旧设备实测只适用于原记录。**本次 Raw-IP 双向硬件转发有待 OpenFi 6C 实机确认。**
+
+### 报文如何进出 PPE
+
+[Linux qmi_wwan](https://github.com/torvalds/linux/blob/v6.12/drivers/net/usb/qmi_wwan.c) 在 Raw-IP 模式下直接收发 IP 数据报，没有以太网头和以太网邻居。补丁 5120 和 5121 配套使用，沿用 5119 的单 MAC 回送路径。
+
+- 下行从 USB 到 LAN。首次送入内部 PPD 时构造临时以太网头，目的地址取自回送网口，源地址由本地管理前缀和接口编号生成。学习包回到 CPU 时恢复原网卡和三层布局，保留 PPE 学习标记，避免重复送入。
+- 上行从 LAN 到 USB。建流时为回送路径生成二层地址，跳过 Raw-IP 口的 ARP/ND 查询。PPE 绑定后回到 CPU 的包按 IP 长度去掉最小帧填充，去掉内部 VLAN 和以太网信息，再交给 USB 网卡。两方向的 USB 传输仍需 CPU 参与。
+- 自动适配限定在 OpenFi 6C / 6C1 的主线 `qmi_wwan` 物理 Raw-IP 接口。候选流量为普通单播 IPv4/IPv6 TCP、UDP。学习时跳过 IP 分片、IPv4 选项、IPv6 扩展头、聚合及带封装标记的包。QMAP 子接口、厂商专用驱动等不在这次适配范围。原有以太网模式沿用原路径。
+- 建流时核对出口 MTU，最大 IP 长度 1500。UDP 上行要求入口 MTU 不大于出口 MTU，否则不建该方向的硬件流。TCP 依赖协商的 MSS，建议保留默认 WAN 区的 MSS 调整。相关接口改变 MTU 后清除绑定并重新学习。切换拨号模式、修改 MTU 或重拨后，请用新连接测试。
+- PPE 的外部接口字段只有 7 位。现在学习 VLAN 和已绑定流使用同一槽位标识，最多 63 个外部接口。保留 MAP-E 的值，重用槽位时翻转一位代次，避免直接截断 Linux ifindex。接口下线时清除相关绑定。PPD 的发送函数负责消费报文，失败计数后不再把已释放的包交回协议栈。
+
+### 查看状态与验证
+
+LuCI 打开 **OpenFi → HNAT 状态**，查看网卡、驱动、回送网桥、全局 BIND 数、每秒包数和错误增量。页面每 3 秒采样，流表统计缓存 30 秒。只读 RPC 为 `ubus call luci.openfi hnat`。直接排查时，可将下方的 `wwan0` 换为实际 USB 网卡名。
+
+```sh
+cat /sys/class/net/wwan0/qmi/raw_ip
+cat /sys/class/net/wwan0/mtu
+cat /sys/module/mtkhnat/parameters/rawip
+readlink /sys/class/net/rxppd/master
+cd /sys/kernel/debug/hnat
+cat hook_toggle hnat_ppd_if external_interface usb_stats hnat_stats
+```
+
+| 计数 | 含义 |
+| --- | --- |
+| `raw_rx` | 下行成功送入内部 PPD，含尚未绑定的学习包 |
+| `raw_tx` | 上行已绑定的回送包被 USB 网卡发送队列接受，无法据此推断空口送达 |
+| `raw_fallback` | 跳过 Raw-IP 收包加速或建流的事件，可能包含协议、聚合或 MTU 限制 |
+| `ppd_tx` | 内部 PPD 成功提交总数，包含其他回送流量，与 `raw_rx` 有重叠 |
+| `ppd_busy`、`ppd_validate_fail`、`ppd_error` | PPD 队列忙、发送校验失败、其他发送错误 |
+| `lookup_miss`、`ext_full` | 外部接口查找失败、槽位用尽 |
+
+从 LAN 客户端向可控的公网服务端发起长连接，选择不经过代理、VPN 的直连流量。分别运行 `iperf3 -c <服务端> -t 30` 和带 `-R` 的反向测试。记录两次测试期间的包数、异常增量、路由器 CPU 占用和吞吐。在路由器本地查看 `/sys/kernel/debug/hnat/all_entry`，按测试连接的地址、端口及方向核对 BIND 与流量变化。该文件含连接信息，请勿直接公开。仅凭全局 BIND、PPD 包数或网卡已注册，无法确认这条连接双向命中硬件。
+
+只关闭这次 Raw-IP 适配时，在 `/etc/modules.conf` 中为 `mtkhnat` 设置 `options mtkhnat rawip=0`，若已有该模块选项则合并到同一行，重启后核对 `/sys/module/mtkhnat/parameters/rawip` 为 `N`。移除所加的 `rawip=0` 并重启即可恢复默认。该选项不修改模块的拨号模式。
+
+---
+
 ## 对照范围
 
 - OpenFi 6C 基线：chasey-dev/immortalwrt-mt798x-rebase，25.12，dea037c4c6bb81acbf2d6e637c4e1f1abd4e9414。

@@ -43,7 +43,7 @@ OpenFi 管理插件 `2026.10.15-r1` 改用 LuCI JavaScript 视图，页面样式
 - **闭源 MT WiFi 7.6.7.3**，配套 `mt7981-fw-20260601` 和 LuCI 无线管理。
 - **实体网口作为 LAN**，USB 模块由 modemd 配置 IPv4 和 IPv6 上行。
 - **modem-pro 0.2.300-30** 通过设备路径匹配模块网卡。LuCI 的「5G终端」提供设备中心和服务控制。
-- **USB HNAT 硬件加速在旧版已实机验证**，支持单 MAC 拓扑下的内部回送，保留 WED 相关组件。
+- **USB HNAT** 保留单 MAC 内部回送与 WED，新增主线 `qmi_wwan` Raw-IP 双向转发适配，待实机验证。LuCI「OpenFi → HNAT 状态」显示回送网桥、外部网卡、全局绑定数、双向报文和错误增量。
 - 单模块默认使用 `modem0`，分开的 DHCPv6 接口使用 `modem0_6`。请为手工接口使用其他名称，避免被自动组网重绑或清理。
 
 ### 风扇与设备管理
@@ -85,10 +85,10 @@ flowchart LR
     B <--> E[PPE / HNAT]
     D <--> E
     E <--> F[内核回送 / USB 驱动]
-    F <--> G[ECM / RNDIS 模块 / WAN]
+    F <--> G[ECM · RNDIS · QMI Raw-IP 模块 / WAN]
 ```
 
-这是功能示意图。USB 总线收发和 ECM/RNDIS 协议处理仍需要 CPU，符合条件的转发/NAT 进入 PPE；代理和加密运算不属于这项硬件 NAT 功能。
+这是功能示意图。USB 总线收发和协议处理仍需要 CPU。PPE 可处理符合条件的转发和 NAT，代理和加密运算由其他组件完成。
 
 当前设备树只启用实体口对应的 **硬件 MAC1**，Linux 将它命名为 **`eth0`**。驱动已修正内部回送对硬件 MAC0 的固定依赖，无需创建额外空网口。具体路径、端口解析及测试依据见 [USB HNAT 实现说明](docs/openfi6c-usb-hnat.md)。
 
@@ -177,7 +177,7 @@ make target/linux/prepare
 bash scripts/check-openfi6c.sh
 ```
 
-检查覆盖设备树、风扇控制、表单整数校验、旧版 WAN 迁移与 modem-pro 默认配置和 **160 组 HNAT 收包分派用例**。Go 1.27.5 编译配方已直接放入源码，供 Xray / OpenList 使用。
+检查覆盖设备树、风扇控制、表单整数校验、旧版 WAN 迁移与 modem-pro 默认配置、**160 组 HNAT 收包分派用例**、Raw-IP 收发、外部接口槽位、PPD 错误处理和 LuCI 状态页。装有 ucode 和 fs 模块时，另运行 `ucode tests/openfi6c/hnat_status.uc` 检查状态后端。Go 1.27.5 编译配方已直接放入源码，供 Xray / OpenList 使用。
 
 ## 源码布局
 
