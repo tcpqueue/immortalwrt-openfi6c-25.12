@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 LUCI_TITLE:=OpenFi Proprietary Configuration.
 LUCI_DEPENDS:=+luci-base
 LUCI_PKGARCH:=all
-PKG_VERSION:=2026.10.15
+PKG_VERSION:=2026.12.23
 PKG_RELEASE:=1
 PKG_PO_VERSION:=$(PKG_VERSION)
 

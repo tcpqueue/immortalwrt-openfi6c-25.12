@@ -1,6 +1,6 @@
 {
 	"luci-app-openfi": {
-		"description": "Grant access to OpenFi fan, switch and modem settings",
+		"description": "Grant access to OpenFi hardware settings and HNAT status",
 		"read": {
 			"file": {
 				"/var/run/openfi-fan.json": [ "read" ],
@@ -13,6 +13,7 @@
 			"ubus": {
 				"file": [ "read", "stat" ],
 				"luci": [ "getUnixtime" ],
+				"luci.openfi": [ "hnat" ],
 				"service": [ "list" ]
 			},
 			"uci": [ "openfi" ]

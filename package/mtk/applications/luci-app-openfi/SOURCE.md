@@ -11,3 +11,8 @@ Retains the previously tested CPU-only four-point fan control, inverted 25 kHz d
 The physical switch controls modem power or LEDs. Network settings are not changed.
 Since 2026.10.15 the page is a LuCI JavaScript view (menu.d, rpcd ACL); it only depends on luci-base.
 Factory test tools and the hard-coded 24.10 opkg repository file are omitted.
+
+The HNAT status page reads the luci.openfi hnat method. rpcd uses fixed debugfs
+and sysfs paths and caches the PPE-wide BIND count for 30 seconds. No flow
+addresses or kernel pointers are returned. Raw-IP and PPD counters are driver
+events, not a measurement of cellular data usage or radio throughput.

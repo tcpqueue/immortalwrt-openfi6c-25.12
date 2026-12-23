@@ -25,5 +25,18 @@
 			"type": "alias",
 			"path": "admin/openfi/openfi6"
 		}
+	},
+
+	"admin/openfi/hnat": {
+		"title": "HNAT 状态",
+		"order": 110,
+		"action": {
+			"type": "view",
+			"path": "openfi/hnat"
+		},
+		"depends": {
+			"acl": [ "luci-app-openfi" ],
+			"uci": { "openfi": true }
+		}
 	}
 }

@@ -88,5 +88,6 @@ function load(stubs) {
 		assert.ok(acl.read.file[path], path + ' must be readable after rpcd resolves the symlink');
 	assert.deepEqual(acl.write, { uci: ['openfi'] }, 'the view only writes its own configuration');
 
+	await require("./hnat_view.cjs")();
 	console.log('OpenFi view: curve rules, legacy defaults, status decoding and ACL files verified.');
 })().catch(e => { console.error(e); process.exitCode = 1; });

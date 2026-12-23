@@ -1,0 +1,81 @@
+'use strict';
+
+import { basename, readfile, readlink } from 'fs';
+
+const hnat = '/sys/kernel/debug/hnat/';
+const net = '/sys/class/net/';
+
+// hnat_stats walks every FOE entry. Share one snapshot across all LuCI sessions.
+let ppe;
+function ppeStatus(now, hook) {
+	if (ppe && ppe.hook == hook && now - ppe.updated < 30)
+		return ppe;
+
+	let bound = 0, capacity = 0;
+	for (let line in split(readfile(hnat + 'hnat_stats') || '', '\n')) {
+		let m = match(line, /^PPE[0-9]+: entry num=([0-9]+), BIND state num=([0-9]+)$/);
+		if (m) {
+			capacity += int(m[1]);
+			bound += int(m[2]);
+		}
+	}
+
+	// The kernel can be set to count FIN, Unbind or Invalid instead of BIND.
+	ppe = { hook, updated: now, bound: capacity ? bound : null, capacity };
+	return ppe;
+}
+
+function externalDevices() {
+	let list = readfile(hnat + 'external_interface');
+	if (list == null)
+		return null;
+
+	let devices = [];
+	for (let line in split(list, '\n')) {
+		// Exclude Wi-Fi and return only names and attributes, never kernel pointers.
+		let m = match(line, /^ext devices \[[0-9]+\] = ((wwan|usb|eth)[a-zA-Z0-9_.-]*) +/);
+		if (!m)
+			continue;
+
+		let path = net + m[1] + '/';
+		let driver = readlink(path + 'device/driver');
+		push(devices, {
+			name: m[1],
+			type: int(readfile(path + 'type')),
+			driver: driver ? basename(driver) : null
+		});
+	}
+	return devices;
+}
+
+function status() {
+	let stamp = clock(true);
+	let now = stamp[0] + stamp[1] / 1e9;
+	let hook = trim(readfile(hnat + 'hook_toggle') || '');
+	if (hook != 'enabled' && hook != 'disabled') {
+		ppe = null;
+		return { hook: null };
+	}
+
+	let counters = {};
+	for (let line in split(readfile(hnat + 'usb_stats') || '', '\n')) {
+		let m = match(line, /^([a-z_]+) +([0-9]+)$/);
+		if (m)
+			counters[m[1]] = int(m[2]);
+	}
+
+	let ppd = match(readfile(hnat + 'hnat_ppd_if') || '', /g_ppdev=([^[:space:]]+)/);
+	let master = readlink(net + 'rxppd/master');
+	let flags = readfile(net + 'rxppd/flags');
+	return {
+		hook, now, counters,
+		ppe: ppeStatus(stamp[0], hook),
+		external: externalDevices(),
+		rawip: trim(readfile('/sys/module/mtkhnat/parameters/rawip') || ''),
+		ppd: ppd && ppd[1] != 'NULL' ? ppd[1] : null,
+		master: master ? basename(master) : null,
+		up: flags != null && !!(int(flags, 16) & 1)
+	};
+}
+
+return { 'luci.openfi': { hnat: { call: status } } };
