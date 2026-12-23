@@ -27,6 +27,15 @@ try_git() {
 		GET_REV="$(git log -n 1 --format="%h" --until "$GET_REV")"
 		;&  # FALLTHROUGH
 	*)
+		# OpenFi was imported as a source snapshot without the OpenWrt
+		# history. Identify the actual checkout, including local updates.
+		if ! git cat-file -e "$REBOOT^{commit}" 2>/dev/null; then
+			local count hash
+			count="$(git rev-list --count "$GET_REV" 2>/dev/null)" || return 1
+			hash="$(git rev-parse --short "$GET_REV" 2>/dev/null)" || return 1
+			REV="r$count-$hash"
+			return 0
+		fi
 		BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 		ORIGIN="$(git rev-parse --verify --symbolic-full-name ${BRANCH}@{u} 2>/dev/null)"
 		[ -n "$ORIGIN" ] || ORIGIN="$(git rev-parse --verify --symbolic-full-name main@{u} 2>/dev/null)"
