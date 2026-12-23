@@ -52,7 +52,7 @@ make -j16
 新增第三方源码直接保存在 package/modem-pro、package/passwall2、package/passwall-packages、package/qfirehose、package/tailscale-community、package/openlist、package/luci-theme-aurora 和 package/user-apps。没有添加第三方 feed；标准 feeds 继续提供公共库及构建工具。`./scripts/feeds install -a` 会保留 package 中已有的源码；不要添加 `-f` 强制覆盖。
 
 - 仅选 PassWall2 26.12.1-r1、Xray 26.12.22 和 HAProxy 3.2.28，保留规则数据与所需依赖。标准 LuCI feed 中仍可选装 PassWall 一代，板级配置及固件不包含它。
-- modem-pro 0.2.300-30 和 LuCI 设备中心。仅保留 ADB 客户端，不启用 TP-Link 的 adb-enablemodem 服务或独立 quectel-cm。
+- modem-pro 0.2.300-31 和 LuCI 设备中心。仅保留 ADB 客户端，不启用 TP-Link 的 adb-enablemodem 服务或独立 quectel-cm。
 - 模组工具：adb 5.0.2、qfirehose 1.4.21（来自 QModem）、minicom 2.9。
 - 社区版 Tailscale LuCI，核心 1.106.4，OpenList LuCI 4.2.4，核心及前端 4.2.10。
 - DiskMan 0.2.13、SMART/分区工具；Samba4 4.22.7；TimeWOL 和 etherwake。
@@ -93,10 +93,12 @@ Xray、OpenList 和 Tailscale 使用 package/build-tools/golang 提供的 Go 1.2
 
 从此前 24.10 固件升级时，先备份配置，建议不保留旧配置。新版实体接口从旧 eth1 变为 eth0，并使用新的无线配置后端，直接保留旧 network/wireless 可能使网络预设无法生效。
 
-## 2026-12-23 本地源码同步
+## 2026-12-23 版本更新
 
 - 基于本仓库默认分支的 efe82d21，将 chasey-dev/immortalwrt-mt798x-rebase 的 25.12 从 468e251661cb46face4ca0c961238282a6eaaa0a 同步至 6b6cb49719cc3ec228ee373fe767ddf48c525a70。内核 6.12.118，保留 OpenFi 的设备树、风扇和无线适配，按新版驱动上下文刷新 5119 补丁。
 - 单独回移 [OpenWrt 87215b42](https://github.com/openwrt/openwrt/commit/87215b42ce7cfd2f43a9423788184a74e09917f0)，解决多提供者依赖在 Kconfig 中产生的递归。当前 feeds 提交见 feeds.conf.default。
 - 移除自带 PassWall 一代及其翻译，仅保留 PassWall2，依赖清单见 openfi6c-app-sources.txt。
 - 从本仓库 4bf1202d 提取 modem-pro、MT5700M-CN 适配、仅 LAN 的板级初始化及旧 WAN 迁移。固件版增量见 package/modem-pro/SOURCE.md。原 openfi-usb-wan 服务、热插拔脚本和初始化脚本均已移除。保留原有有线 LAN 与风扇、供电控制。
 - 主机测试需进入 package/modem-pro，运行 go test -race ./... 和 go vet ./...。仅模拟 UCI、sysfs 和服务控制，未覆盖真实网络、运营商、硬件加速及刷写。
+- 新增 [Raw-IP 双向回送适配和 LuCI 统计](openfi6c-usb-hnat.md)，保留原有以太网模式。
+- modem-pro 0.2.300-31 对齐主线 qmi_wwan 网卡与移远、广和通的 WDA 请求。两家默认单路使用 Raw-IP，已配置 QMAP 时沿用厂商路径。见[编译与测试](build-openfi6c.md)。

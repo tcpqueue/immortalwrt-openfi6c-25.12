@@ -42,3 +42,4 @@ Xray, OpenList and Tailscale explicitly use golang1.27/host.
 
 package/modem-pro: https://github.com/tcpqueue/modem-pro.git @ 9866ff4bc14be4d359899194b700c6a6d8fcab20
 OpenFi integration and local fixes: see package/modem-pro/SOURCE.md.
+Quectel QConnectManager 1.6.8: https://sources.immortalwrt.org/quectel-cm-1.6.8.tar.gz (SHA-256 30de214fe17c7930774dbb48113a26ffa3a68fd2918badc69b71e12dbd729032)
